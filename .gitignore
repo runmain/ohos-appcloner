@@ -1,0 +1,29 @@
+# Local build outputs, native caches, temporary signing material, and emulator verification artifacts
+.build/
+.hvigor/
+.idea/
+oh_modules/
+**/oh_modules/
+entry/build/
+entry/.cxx/
+**/.cxx/
+build/
+local.properties
+
+# Packaged binaries and temporary artifacts
+*.hap
+*.hsp
+*.app
+*.apk
+*.log
+*.tmp
+*.swp
+*.swo
+
+# Python / OS / Editor caches
+__pycache__/
+**/__pycache__/
+*.py[cod]
+.pytest_cache/
+.DS_Store
+**/.DS_Store

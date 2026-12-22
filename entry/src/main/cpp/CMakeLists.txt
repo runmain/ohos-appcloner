@@ -1,0 +1,18 @@
+cmake_minimum_required(VERSION 3.16)
+project(apk_dock_engine LANGUAGES C CXX)
+# SDK 26 ships Clang only; its legacy GCC toolchain hint is unused by Clang 20.
+# Remove the unused compiler argument rather than masking any source warning.
+set(CMAKE_C_COMPILER_EXTERNAL_TOOLCHAIN "")
+set(CMAKE_CXX_COMPILER_EXTERNAL_TOOLCHAIN "")
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+include(${CMAKE_CURRENT_LIST_DIR}/dependencies.cmake)
+file(GLOB CORE_SOURCES CONFIGURE_DEPENDS ${CMAKE_CURRENT_LIST_DIR}/core/*.cpp)
+list(FILTER CORE_SOURCES EXCLUDE REGEX "/slicer_strict_checks\\.cpp$")
+add_library(dock_core STATIC ${CORE_SOURCES})
+target_include_directories(dock_core PUBLIC ${CMAKE_CURRENT_LIST_DIR})
+target_compile_options(dock_core PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(dock_core PUBLIC dock_slicer dock_crypto MINIZIP::minizip ZLIB::ZLIB libhuks_ndk.z.so)
+add_library(apk_dock_engine SHARED napi_entry.cpp)
+target_compile_options(apk_dock_engine PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(apk_dock_engine PRIVATE dock_core libace_napi.z.so)

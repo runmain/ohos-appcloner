@@ -1,0 +1,83 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="192" height="192" viewBox="0 0 192 192">
+  <defs>
+    <!-- Background Gradient: Deep Oceanic Slate Teal to Midnight Teal -->
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#184144"/>
+      <stop offset="50%" stop-color="#113134"/>
+      <stop offset="100%" stop-color="#0A1E20"/>
+    </linearGradient>
+
+    <!-- Head-Unit Screen Frame Gradient -->
+    <linearGradient id="screenGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#234E52"/>
+      <stop offset="100%" stop-color="#16393C"/>
+    </linearGradient>
+
+    <!-- App Content Zone Gradient (Soft Sage to Pearl) -->
+    <linearGradient id="appContentGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#F2F7F5"/>
+      <stop offset="100%" stop-color="#E1ECE8"/>
+    </linearGradient>
+
+    <!-- Avoidance / Clearance Buffer Accent (Luminous Emerald Teal) -->
+    <linearGradient id="bufferGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#36D1A0"/>
+      <stop offset="100%" stop-color="#22B285"/>
+    </linearGradient>
+
+    <!-- Car Screen Outer Shadow -->
+    <filter id="screenShadow" x="-10%" y="-10%" width="125%" height="125%">
+      <feDropShadow dx="0" dy="6" stdDeviation="6" flood-color="#051214" flood-opacity="0.55"/>
+    </filter>
+
+    <!-- Content Inner Glow / Shadow -->
+    <filter id="cardShadow" x="-10%" y="-10%" width="120%" height="120%">
+      <feDropShadow dx="0" dy="3" stdDeviation="3" flood-color="#0D2729" flood-opacity="0.25"/>
+    </filter>
+  </defs>
+
+  <!-- Base App Icon Tile: Smooth squircle container -->
+  <rect width="192" height="192" rx="42" fill="url(#bgGrad)"/>
+
+  <!-- Subtle Rim Light / Inner Border on Icon Background -->
+  <rect x="1.5" y="1.5" width="189" height="189" rx="40.5" fill="none" stroke="#3D7377" stroke-width="1.5" stroke-opacity="0.4"/>
+
+  <!-- Car Head-Unit Display Frame (Landscape Aspect Motif) -->
+  <g filter="url(#screenShadow)">
+    <rect x="24" y="32" width="144" height="128" rx="20" fill="url(#screenGrad)"/>
+    <rect x="25" y="33" width="142" height="126" rx="19" fill="none" stroke="#3D7276" stroke-width="1.5" stroke-opacity="0.6"/>
+  </g>
+
+  <!-- Car Screen Glass Display Area -->
+  <rect x="32" y="40" width="128" height="112" rx="14" fill="#0D2325"/>
+
+  <!-- Top Status Bar Micro Indicators on Display -->
+  <rect x="42" y="46" width="24" height="3" rx="1.5" fill="#4C8084" opacity="0.8"/>
+  <circle cx="140" cy="47.5" r="2" fill="#4C8084" opacity="0.8"/>
+  <circle cx="147" cy="47.5" r="2" fill="#4C8084" opacity="0.8"/>
+
+  <!-- Avoided / Lifted App Content Window (Safe Region) -->
+  <g filter="url(#cardShadow)">
+    <rect x="40" y="54" width="112" height="58" rx="10" fill="url(#appContentGrad)"/>
+  </g>
+
+  <!-- App Window Content Skeleton (Navigation/Map Lines motif) -->
+  <rect x="48" y="62" width="38" height="6" rx="3" fill="#1C4B4F" opacity="0.85"/>
+  <rect x="48" y="72" width="22" height="4" rx="2" fill="#4E787A" opacity="0.6"/>
+  <path d="M102 88 L114 70 L126 80 L140 64" fill="none" stroke="#2D827B" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" opacity="0.7"/>
+
+  <!-- Vertical Lift Indicator Arrows (Depicting Upward Padding Shift) -->
+  <path d="M96 100 L96 82 M90 88 L96 82 L102 88" fill="none" stroke="#164346" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- Bottom Avoidance Padding Clearance Zone (The Dock Clearance) -->
+  <rect x="40" y="116" width="112" height="26" rx="8" fill="url(#bufferGrad)"/>
+
+  <!-- Car Dock Simulation Elements (Vehicle Control Icons / Dock Pill) -->
+  <rect x="52" y="125" width="20" height="8" rx="4" fill="#0D2A26" opacity="0.85"/>
+  <circle cx="86" cy="129" r="4" fill="#0D2A26" opacity="0.85"/>
+  <circle cx="106" cy="129" r="4" fill="#0D2A26" opacity="0.85"/>
+  <rect x="120" y="125" width="20" height="8" rx="4" fill="#0D2A26" opacity="0.85"/>
+
+  <!-- Sparkle / Calibration Indicator -->
+  <circle cx="144" cy="40" r="1.5" fill="#36D1A0" opacity="0.9"/>
+</svg>

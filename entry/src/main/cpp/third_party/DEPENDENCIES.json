@@ -1,0 +1,38 @@
+{
+  "schemaVersion": 1,
+  "dependencies": [
+    {
+      "name": "aosp-slicer",
+      "source": "https://android.googlesource.com/platform/tools/dexter",
+      "commit": "d992a222ec28b56efa29f9104db060379298049c",
+      "archiveSha256": "3c459601b1ff5714762f2648d3678cd892c74035f6fda50d207a5929411ef972",
+      "vendoredSubdirectory": "slicer",
+      "license": "Apache-2.0",
+      "localChanges": [
+        "export/slicer/reader.h: correct offset and size range-check macro arguments",
+        "Upstream common.cc is replaced at build time by core/slicer_strict_checks.cpp so validation failures throw instead of aborting"
+      ]
+    },
+    {
+      "name": "minizip-ng",
+      "source": "https://github.com/zlib-ng/minizip-ng",
+      "version": "4.0.10",
+      "commit": "f3ed731e27a97e30dffe076ed5e0537daae5c1bd",
+      "archiveSha256": "c362e35ee973fa7be58cc5e38a4a6c23cc8f7e652555daf4f115a9eb2d3a6be7",
+      "vendoredSubdirectory": "minizip-ng",
+      "license": "Zlib",
+      "localChanges": []
+    },
+    {
+      "name": "mbedTLS",
+      "source": "https://github.com/Mbed-TLS/mbedtls",
+      "version": "3.6.8",
+      "commit": "82e69999f91126589a28b70dd75b69fbcabe2711",
+      "archiveSha256": "245c192db137c25224b02f72c06f77144d1f2f29823648a022e20fc159b45260",
+      "vendoredSubdirectory": "mbedtls",
+      "license": "Apache-2.0 OR GPL-2.0-or-later",
+      "localChanges": [],
+      "configuration": "dock_mbedtls_config.h; minimal RSA/SHA/ASN.1/X.509; no network/TLS engine"
+    }
+  ]
+}

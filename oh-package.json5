@@ -1,0 +1,8 @@
+{
+  "modelVersion": "6.0.0",
+  "name": "apk-dock-padding",
+  "version": "1.0.0",
+  "description": "SDK 26 offline APK Dock padding tool",
+  "dependencies": {},
+  "devDependencies": {}
+}

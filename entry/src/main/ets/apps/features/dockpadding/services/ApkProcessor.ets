@@ -1,0 +1,139 @@
+import { common } from '@kit.AbilityKit';
+import { FileOps } from '../../../../shared/contracts/FileOps';
+import { BusinessError } from '@kit.BasicServicesKit';
+import { generatePatchedApk, getSignerCertificateFingerprint, GenerateOptions, NativeEngineError,
+  ProgressEvent } from 'libapk_dock_engine.so';
+import { GenerationPhase } from '../../../../shared/contracts/DockPaddingContracts';
+import { GenerationState } from '../models/GenerationState';
+import { HistoryItem, HistoryStore } from '../models/HistoryStore';
+import { FileBridge } from './FileBridge';
+
+export class ApkProcessor {
+  readonly state: GenerationState;
+  readonly history: HistoryStore;
+  readonly files: FileBridge;
+  private context: common.UIAbilityContext;
+  private alive: boolean = true;
+  private generation: number = 0;
+
+  constructor(context: common.UIAbilityContext, state: GenerationState, history: HistoryStore) {
+    this.context = context;
+    this.state = state;
+    this.history = history;
+    this.files = new FileBridge(context);
+  }
+
+  dispose(): void {
+    this.alive = false;
+    this.generation += 1;
+  }
+
+  private message(error: BusinessError): string {
+    const native = error as NativeEngineError;
+    return (native.stage === undefined ? '' : native.stage + ': ') + error.message;
+  }
+
+  async initialize(): Promise<void> {
+    this.files.cleanupOrphanedCaches();
+    this.history.load();
+    try {
+      const fingerprint: string | null = await getSignerCertificateFingerprint(this.context.filesDir + '/apk_dock_padding_v1.der');
+      if (this.alive) {
+        this.state.certificateFingerprint = fingerprint === null ? '' : fingerprint;
+      }
+    } catch (error) {
+      if (this.alive) {
+        this.state.errorMessage = this.message(error as BusinessError);
+      }
+    }
+  }
+
+  async selectInput(sandboxName: string = ''): Promise<void> {
+    if (this.state.busy) {
+      return;
+    }
+    this.state.beginImport();
+    try {
+      const input = sandboxName.length === 0 ? await this.files.selectApk() : await this.files.importSandboxSample(sandboxName);
+      if (!this.alive) {
+        if (input !== undefined) {
+          this.files.releaseInput(input);
+        }
+        return;
+      }
+      if (input === undefined) {
+        this.state.cancelImport();
+        return;
+      }
+      const previous = this.state.input;
+      this.state.acceptInput(input);
+      if (previous !== undefined) {
+        this.files.releaseInput(previous);
+      }
+    } catch (error) {
+      if (this.alive) {
+        this.state.fail(this.message(error as BusinessError));
+      }
+    }
+  }
+
+  async generate(): Promise<void> {
+    const input = this.state.input;
+    if (!this.state.canGenerate || input === undefined) {
+      return;
+    }
+    const ratio: number = this.state.ratioTenths;
+    const token: number = ++this.generation;
+    const id: string = FileBridge.newId();
+    this.state.beginGeneration();
+    try {
+      await this.files.ensureSpace(input.byteSize);
+      const helper: Uint8Array = await this.context.resourceManager.getRawFileContent('runtime_helper.dex');
+      const outputName: string = HistoryStore.outputName(input.displayName, ratio);
+      const options: GenerateOptions = { inputApkPath: input.sandboxPath,
+        outputApkPath: this.history.outputPath(id, outputName),
+        workDirPath: this.context.cacheDir + '/jobs/' + id,
+        certStoragePath: this.context.filesDir + '/apk_dock_padding_v1.der',
+        runtimeHelperDex: helper.buffer.slice(helper.byteOffset, helper.byteOffset + helper.byteLength), ratioTenths: ratio };
+      const report = await generatePatchedApk(options, (event: ProgressEvent) => {
+        if (this.alive && token === this.generation) {
+          this.state.progress(event);
+        }
+      });
+      // Persist only a Native-verified artifact, even if its former UI has closed.
+      this.history.add(id, input.displayName, ratio, report);
+      if (this.alive && token === this.generation) {
+        this.state.ready(report);
+      }
+    } catch (error) {
+      if (this.alive && token === this.generation) {
+        this.state.fail(this.message(error as BusinessError));
+      }
+    }
+  }
+
+  async exportItem(item: HistoryItem): Promise<void> {
+    if (this.state.busy || !item.report.v2Verified || !FileOps.exists(item.report.outputApkPath)) {
+      return;
+    }
+    this.state.exporting = true;
+    this.state.errorMessage = '';
+    try {
+      if (await this.files.exportApk(item.report.outputApkPath, item.fileName)) {
+        this.history.markExported(item);
+        if (this.alive && this.state.report?.outputApkPath === item.report.outputApkPath) {
+          this.state.phase = GenerationPhase.Exported;
+          this.state.stageMessage = '已导出';
+        }
+      }
+    } catch (error) {
+      if (this.alive) {
+        this.state.errorMessage = this.message(error as BusinessError);
+      }
+    } finally {
+      if (this.alive) {
+        this.state.exporting = false;
+      }
+    }
+  }
+}
