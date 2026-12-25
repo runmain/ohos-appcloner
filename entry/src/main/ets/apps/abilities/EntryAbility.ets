@@ -50,6 +50,7 @@ export default class EntryAbility extends UIAbility {
   onWindowStageCreate(windowStage: window.WindowStage): void {
     windowStage.getMainWindow().then((win: window.Window) => {
       this.mainWindow = win;
+      AppDependencies.bindWindow(win);
 
       // Enable full screen immersive layout
       win.setWindowLayoutFullScreen(true).catch((err: Error) => {
@@ -94,6 +95,8 @@ export default class EntryAbility extends UIAbility {
   }
 
   onWindowStageDestroy(): void {
+    AppDependencies.resetKeepScreenOn();
+    AppDependencies.bindWindow(undefined);
     if (this.mainWindow !== undefined && this.onAvoidAreaChangeCallback !== undefined) {
       try {
         this.mainWindow.off('avoidAreaChange', this.onAvoidAreaChangeCallback);

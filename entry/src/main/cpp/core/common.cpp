@@ -69,17 +69,73 @@ WriteFile::WriteFile(const std::string& path) {
     fd_ = ::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
     require(fd_ >= 0, "ZIP_ALIGN", "cannot create exclusive output file");
 }
-WriteFile::~WriteFile() { if (fd_ >= 0) ::close(fd_); }
-void WriteFile::write(const uint8_t* d, size_t n) {
+WriteFile::~WriteFile() {
+    if (fd_ >= 0) {
+        if (buffered_ > 0) {
+            size_t done = 0;
+            while (done < buffered_) {
+                ssize_t wrote = ::write(fd_, buffer_.data() + done, buffered_ - done);
+                if (wrote < 0 && errno == EINTR) continue;
+                if (wrote <= 0) break;
+                done += static_cast<size_t>(wrote);
+            }
+        }
+        ::close(fd_);
+    }
+}
+void WriteFile::writeAll(const uint8_t* d, size_t n) {
     size_t done = 0;
     while (done < n) {
         ssize_t wrote = ::write(fd_, d + done, n - done);
         if (wrote < 0 && errno == EINTR) continue;
-        require(wrote > 0, "ZIP_ALIGN", "short or failed output write"); done += static_cast<size_t>(wrote);
+        require(wrote > 0, "ZIP_ALIGN", "short or failed output write");
+        done += static_cast<size_t>(wrote);
     }
-    position_ += n;
 }
-void WriteFile::sync() { require(::fsync(fd_) == 0, "ZIP_ALIGN", "output fsync failed"); }
+void WriteFile::flush() {
+    if (buffered_ == 0) return;
+    writeAll(buffer_.data(), buffered_);
+    buffered_ = 0;
+}
+void WriteFile::write(const uint8_t* d, size_t n) {
+    if (n == 0) return;
+    if (buffer_.empty()) {
+        if (n >= kChunk) {
+            writeAll(d, n);
+            position_ += n;
+            return;
+        }
+        buffer_.resize(kChunk);
+    }
+    if (buffered_ + n <= buffer_.size()) {
+        std::memcpy(buffer_.data() + buffered_, d, n);
+        buffered_ += n;
+        position_ += n;
+        return;
+    }
+    size_t offset = 0;
+    if (buffered_ > 0) {
+        size_t space = buffer_.size() - buffered_;
+        std::memcpy(buffer_.data() + buffered_, d, space);
+        buffered_ = buffer_.size();
+        flush();
+        offset += space;
+        n -= space;
+        position_ += space;
+    }
+    if (n >= buffer_.size()) {
+        writeAll(d + offset, n);
+        position_ += n;
+    } else if (n > 0) {
+        std::memcpy(buffer_.data(), d + offset, n);
+        buffered_ = n;
+        position_ += n;
+    }
+}
+void WriteFile::sync() {
+    flush();
+    require(::fsync(fd_) == 0, "ZIP_ALIGN", "output fsync failed");
+}
 Bytes readFile(const std::string& path, size_t max) { ReadFile f(path); require(f.size() <= max, "INPUT", "file exceeds safety budget"); return f.read(0, f.size()); }
 void syncDirectory(const std::filesystem::path& path) {
     int fd = ::open(path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
@@ -98,9 +154,21 @@ void atomicWrite(const std::string& path, const Bytes& b) {
         syncDirectory(p.parent_path());
     } catch (...) { ::unlink(tmp.c_str()); throw; }
 }
+void copyRange(const ReadFile& source, uint64_t o, uint64_t n, WriteFile& target, Bytes& scratch) {
+    if (n == 0) return;
+    if (scratch.empty()) scratch.resize(kChunk);
+    while (n != 0) {
+        size_t count = std::min<uint64_t>(n, scratch.size());
+        source.read(o, scratch.data(), count);
+        target.write(scratch.data(), count);
+        o += count;
+        n -= count;
+    }
+}
 void copyRange(const ReadFile& source, uint64_t o, uint64_t n, WriteFile& target) {
-    Bytes buffer(kChunk);
-    while (n != 0) { size_t count = std::min<uint64_t>(n, buffer.size()); source.read(o, buffer.data(), count); target.write(buffer.data(), count); o += count; n -= count; }
+    if (n == 0) return;
+    Bytes scratch(std::min<uint64_t>(n, kChunk));
+    copyRange(source, o, n, target, scratch);
 }
 std::string fileSha256(const std::string& path) {
     ReadFile f(path); Sha256 h; Bytes b(kChunk);

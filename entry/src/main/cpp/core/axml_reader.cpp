@@ -81,6 +81,9 @@ PackageIdentity readManifest(const Bytes& b) {
                     require(valueType == 0x10 || valueType == 0x11, "AXML", "version code must be a literal integer");
                     if (id == 0x0101021b) { minor = data; version = true; } else major = data;
                 }
+                if (tag == "manifest" && id == 0x0101021c) {
+                    identity.versionName = value();
+                }
                 if (tag == "application" && id == 0x010104ea) {
                     // Literal bool/int: honor its value; resource reference (@bool/...): conservatively
                     // assume false so .so libraries are stored uncompressed and 16 KiB aligned.

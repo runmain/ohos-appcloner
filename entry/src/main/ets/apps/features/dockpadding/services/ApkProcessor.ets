@@ -4,6 +4,7 @@ import { BusinessError } from '@kit.BasicServicesKit';
 import { generatePatchedApk, getSignerCertificateFingerprint, GenerateOptions, NativeEngineError,
   ProgressEvent } from 'libapk_dock_engine.so';
 import { GenerationPhase } from '../../../../shared/contracts/DockPaddingContracts';
+import { AppDependencies } from '../../../shell/AppDependencies';
 import { GenerationState } from '../models/GenerationState';
 import { HistoryItem, HistoryStore } from '../models/HistoryStore';
 import { FileBridge } from './FileBridge';
@@ -15,6 +16,7 @@ export class ApkProcessor {
   private context: common.UIAbilityContext;
   private alive: boolean = true;
   private generation: number = 0;
+  private timerId: number = -1;
 
   constructor(context: common.UIAbilityContext, state: GenerationState, history: HistoryStore) {
     this.context = context;
@@ -23,9 +25,28 @@ export class ApkProcessor {
     this.files = new FileBridge(context);
   }
 
+  private stopTimer(): void {
+    if (this.timerId !== -1) {
+      clearInterval(this.timerId);
+      this.timerId = -1;
+    }
+  }
+
+  private startTimer(token: number): void {
+    this.stopTimer();
+    this.timerId = setInterval(() => {
+      if (this.alive && token === this.generation) {
+        this.state.tick();
+      } else {
+        this.stopTimer();
+      }
+    }, 200);
+  }
+
   dispose(): void {
     this.alive = false;
     this.generation += 1;
+    this.stopTimer();
   }
 
   private message(error: BusinessError): string {
@@ -53,6 +74,7 @@ export class ApkProcessor {
       return;
     }
     this.state.beginImport();
+    AppDependencies.acquireKeepScreenOn();
     try {
       const input = sandboxName.length === 0 ? await this.files.selectApk() : await this.files.importSandboxSample(sandboxName);
       if (!this.alive) {
@@ -74,6 +96,8 @@ export class ApkProcessor {
       if (this.alive) {
         this.state.fail(this.message(error as BusinessError));
       }
+    } finally {
+      AppDependencies.releaseKeepScreenOn();
     }
   }
 
@@ -86,6 +110,8 @@ export class ApkProcessor {
     const token: number = ++this.generation;
     const id: string = FileBridge.newId();
     this.state.beginGeneration();
+    this.startTimer(token);
+    AppDependencies.acquireKeepScreenOn();
     try {
       await this.files.ensureSpace(input.byteSize);
       const helper: Uint8Array = await this.context.resourceManager.getRawFileContent('runtime_helper.dex');
@@ -109,17 +135,34 @@ export class ApkProcessor {
       if (this.alive && token === this.generation) {
         this.state.fail(this.message(error as BusinessError));
       }
+    } finally {
+      if (token === this.generation) {
+        this.stopTimer();
+      }
+      AppDependencies.releaseKeepScreenOn();
     }
   }
 
-  async exportItem(item: HistoryItem): Promise<void> {
+  async exportItem(item: HistoryItem, customFileName?: string): Promise<void> {
     if (this.state.busy || !item.report.v2Verified || !FileOps.exists(item.report.outputApkPath)) {
+      return;
+    }
+    let exportFileName: string = '';
+    try {
+      exportFileName = customFileName !== undefined
+        ? HistoryStore.normalizeExportName(customFileName)
+        : HistoryStore.defaultExportNameForItem(item);
+    } catch (error) {
+      if (this.alive) {
+        this.state.errorMessage = (error as Error).message;
+      }
       return;
     }
     this.state.exporting = true;
     this.state.errorMessage = '';
+    AppDependencies.acquireKeepScreenOn();
     try {
-      if (await this.files.exportApk(item.report.outputApkPath, item.fileName)) {
+      if (await this.files.exportApk(item.report.outputApkPath, exportFileName)) {
         this.history.markExported(item);
         if (this.alive && this.state.report?.outputApkPath === item.report.outputApkPath) {
           this.state.phase = GenerationPhase.Exported;
@@ -134,6 +177,7 @@ export class ApkProcessor {
       if (this.alive) {
         this.state.exporting = false;
       }
+      AppDependencies.releaseKeepScreenOn();
     }
   }
 }

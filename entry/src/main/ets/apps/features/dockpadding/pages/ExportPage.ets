@@ -11,6 +11,7 @@ export struct ExportPage {
   @Param processor: ApkProcessor | undefined = undefined;
   @Param topAvoidHeight: number = 0;
   @Param bottomAvoidHeight: number = 0;
+  @Event onRequestExport: (item: HistoryItem) => void = (_item: HistoryItem) => {};
 
   private confirmDelete(item: HistoryItem): void {
     try {
@@ -110,7 +111,7 @@ export struct ExportPage {
             history: this.history,
             busy: this.state.busy,
             onExport: (item: HistoryItem) => {
-              this.processor?.exportItem(item);
+              this.onRequestExport(item);
             },
             onDelete: (item: HistoryItem) => {
               this.confirmDelete(item);

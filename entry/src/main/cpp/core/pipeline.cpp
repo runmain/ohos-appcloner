@@ -40,24 +40,86 @@ GenerateReport generatePatchedApk(const GenerateOptions& options, const std::fun
         if (pendingOwned) require(::unlink(pendingPath.c_str()) == 0 || errno == ENOENT, "VERIFY", "cannot remove owned pending output");
         std::error_code error; std::filesystem::remove_all(work, error); require(!error, "VERIFY", "cannot clean exclusive work directory");
     };
-    auto progress = [&](int step, int percent, const std::string& message) { if (callback) callback(ProgressEvent{step,5,percent,message}); };
+    int lastStep = 0;
+    int lastPercent = -1;
+    auto lastEmit = std::chrono::steady_clock::now() - std::chrono::seconds(1);
+    auto progress = [&](int step, int percent, const std::string& message, bool force = false) {
+        if (!callback) return;
+        if (step < lastStep) return;
+        if (percent < lastPercent) percent = lastPercent;
+        if (percent > 100) percent = 100;
+        const auto now = std::chrono::steady_clock::now();
+        const bool stepChanged = step != lastStep;
+        if (!force && !stepChanged && percent != 100) {
+            if (percent == lastPercent) return;
+            if (now - lastEmit < std::chrono::milliseconds(150)) return;
+        }
+        lastStep = step;
+        lastPercent = percent;
+        lastEmit = now;
+        callback(ProgressEvent{step, 5, percent, message});
+    };
+    auto rangeProgress = [&](int step, int startPct, int endPct, size_t done, size_t total, const std::string& prefix) {
+        if (total == 0) return;
+        int pct = startPct + static_cast<int>((static_cast<uint64_t>(done) * static_cast<uint64_t>(endPct - startPct)) / total);
+        progress(step, pct, prefix + " (" + std::to_string(done) + "/" + std::to_string(total) + ")");
+    };
     try {
-        GenerateReport report; report.outputApkPath = output.string(); report.inputSha256 = fileSha256(input.string());
-        progress(1, 5, "预检 ZIP 与包身份"); ZipArchive source(input.string()); TrackedEntries resources = source.precheck(); const auto* manifest = source.find("AndroidManifest.xml"); PackageIdentity identity = readManifest(source.read(*manifest, 16 * kChunk));
-        report.packageName = identity.packageName; report.versionCode = std::to_string(identity.versionCode); report.trackedEntryCount = resources.size();
-        progress(2, 20, "跨 DEX 分析与 Activity 插桩"); DexResult dex = transformDexes(source, options.runtimeHelperDex, options.ratioTenths, work.string()); report.patchedActivities = dex.patchedActivities; report.helperDexMode = dex.helperDexMode;
-        progress(3, 45, "流式重打包与资源/原生库对齐"); std::string unsignedPath = (work / "aligned.apk").string(), signedPath = (work / "signed.apk").string(); repackZip(source, dex.replacements, unsignedPath, work.string(), identity.extractNativeLibs); { ZipArchive aligned(unsignedPath); verifyTracked(aligned, resources, identity.extractNativeLibs); }
-        progress(4, 65, "持久设备身份与 APK v2 签名"); auto signer = createSigner(cert.string()); report.certificateSha256 = hex(sha256(signer->certificate())); signApkV2(unsignedPath, signedPath, *signer);
-        progress(5, 85, "回读验证全部六项交付门禁");
-        // Cache and persistent files can be distinct mounts on HarmonyOS. Copy
-        // to an exclusive sibling first, then atomically rename without overwrite.
-        { WriteFile pending(pendingPath); pendingOwned = true; ReadFile signedFile(signedPath); copyRange(signedFile, 0, signedFile.size(), pending); pending.sync(); }
-        const int publishResult = renameExclusive(pendingPath, output.string());
-        const int publishError = errno;
+        GenerateReport report; report.outputApkPath = output.string();
+        progress(1, 5, "预检 ZIP 与包身份", true);
+        report.inputSha256 = fileSha256(input.string());
+        ZipArchive source(input.string());
+        TrackedEntries resources = source.precheck([&](size_t done, size_t total) {
+            rangeProgress(1, 8, 18, done, total, "预检 ZIP 条目与资源摘要");
+        });
+        progress(1, 19, "解析 AndroidManifest 包身份", true);
+        const auto* manifest = source.find("AndroidManifest.xml");
+        PackageIdentity identity = readManifest(source.read(*manifest, 16 * kChunk));
+        report.packageName = identity.packageName; report.versionCode = std::to_string(identity.versionCode); report.versionName = identity.versionName; report.trackedEntryCount = resources.size();
+
+        progress(2, 20, "跨 DEX 分析与 Activity 插桩", true);
+        DexResult dex = transformDexes(source, options.runtimeHelperDex, options.ratioTenths, work.string(), [&](size_t done, size_t total) {
+            rangeProgress(2, 21, 43, done, total, "分析与插桩 DEX");
+        });
+        report.patchedActivities = dex.patchedActivities; report.helperDexMode = dex.helperDexMode;
+
+        progress(3, 45, "流式重打包与资源/原生库对齐", true);
+        std::string unsignedPath = (work / "aligned.apk").string(), signedPath = (work / "signed.apk").string();
+        repackZip(source, dex.replacements, unsignedPath, work.string(), identity.extractNativeLibs, [&](size_t done, size_t total) {
+            rangeProgress(3, 46, 63, done, total, "流式写入与对齐条目");
+        });
+
+        progress(4, 65, "持久设备身份与 APK v2 签名", true);
+        auto signer = createSigner(cert.string());
+        report.certificateSha256 = hex(sha256(signer->certificate()));
+        signApkV2(unsignedPath, signedPath, *signer, [&](size_t done, size_t total) {
+            rangeProgress(4, 66, 83, done, total, "计算 v2 分块摘要并写入签名块");
+        });
+
+        progress(5, 85, "发布产物并回读验证六项门禁", true);
+        // Prefer O(1) atomic exclusive rename when work and output share a mount;
+        // fall back to exclusive sibling copy + rename across distinct mounts.
+        int publishResult = renameExclusive(signedPath, output.string());
+        int publishError = errno;
+        if (publishResult != 0 && publishError == EXDEV) {
+            { WriteFile pending(pendingPath); pendingOwned = true; ReadFile signedFile(signedPath); copyRange(signedFile, 0, signedFile.size(), pending); pending.sync(); }
+            publishResult = renameExclusive(pendingPath, output.string());
+            publishError = errno;
+        }
         require(publishResult == 0, "VERIFY", "atomic no-overwrite publish failed: " + std::string(std::strerror(publishError)));
         pendingOwned = false; outputOwned = true;
-        verifyFinalApk(output.string(), identity, resources, signer->certificate()); require(fileSha256(input.string()) == report.inputSha256, "VERIFY", "original input changed during generation"); report.outputSha256 = fileSha256(output.string()); report.v2Verified = true; syncDirectory(output.parent_path()); cleanup(false);
-        report.elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count(); progress(5,100,"生成已验证，等待导出"); return report;
+        verifyFinalApk(output.string(), identity, resources, signer->certificate(), [&](size_t done, size_t total) {
+            rangeProgress(5, 86, 97, done, total, "回读校验签名与受保护资源");
+        });
+        progress(5, 98, "核对输入输出文件指纹", true);
+        require(fileSha256(input.string()) == report.inputSha256, "VERIFY", "original input changed during generation");
+        report.outputSha256 = fileSha256(output.string());
+        report.v2Verified = true;
+        syncDirectory(output.parent_path());
+        cleanup(false);
+        report.elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
+        progress(5, 100, "生成已验证，等待导出", true);
+        return report;
     } catch (...) { cleanup(true); throw; }
 }
 std::string jsonString(const std::string& s) {
@@ -66,6 +128,6 @@ std::string jsonString(const std::string& s) {
     return out + "\"";
 }
 std::string reportJson(const GenerateReport& r) {
-    return "{\"outputApkPath\":" + jsonString(r.outputApkPath) + ",\"packageName\":" + jsonString(r.packageName) + ",\"versionCode\":" + jsonString(r.versionCode) + ",\"patchedActivities\":" + std::to_string(r.patchedActivities) + ",\"helperDexMode\":" + jsonString(r.helperDexMode) + ",\"trackedEntryCount\":" + std::to_string(r.trackedEntryCount) + ",\"v2Verified\":" + (r.v2Verified ? "true" : "false") + ",\"certificateSha256\":" + jsonString(r.certificateSha256) + ",\"inputSha256\":" + jsonString(r.inputSha256) + ",\"outputSha256\":" + jsonString(r.outputSha256) + ",\"elapsedMs\":" + std::to_string(r.elapsedMs) + "}";
+    return "{\"outputApkPath\":" + jsonString(r.outputApkPath) + ",\"packageName\":" + jsonString(r.packageName) + ",\"versionCode\":" + jsonString(r.versionCode) + ",\"versionName\":" + jsonString(r.versionName) + ",\"patchedActivities\":" + std::to_string(r.patchedActivities) + ",\"helperDexMode\":" + jsonString(r.helperDexMode) + ",\"trackedEntryCount\":" + std::to_string(r.trackedEntryCount) + ",\"v2Verified\":" + (r.v2Verified ? "true" : "false") + ",\"certificateSha256\":" + jsonString(r.certificateSha256) + ",\"inputSha256\":" + jsonString(r.inputSha256) + ",\"outputSha256\":" + jsonString(r.outputSha256) + ",\"elapsedMs\":" + std::to_string(r.elapsedMs) + "}";
 }
 }

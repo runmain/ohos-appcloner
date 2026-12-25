@@ -34,7 +34,7 @@ napi_value error(napi_env env, const std::string& stage, int code, const std::st
 }
 napi_value report(napi_env env, const dock::GenerateReport& r) {
     napi_value out; checked(napi_create_object(env, &out));
-    for (auto pair : {std::pair<const char*, const std::string*>{"outputApkPath",&r.outputApkPath}, {"packageName",&r.packageName}, {"versionCode",&r.versionCode}, {"helperDexMode",&r.helperDexMode}, {"certificateSha256",&r.certificateSha256}, {"inputSha256",&r.inputSha256}, {"outputSha256",&r.outputSha256}}) set(env,out,pair.first,string(env,*pair.second));
+    for (auto pair : {std::pair<const char*, const std::string*>{"outputApkPath",&r.outputApkPath}, {"packageName",&r.packageName}, {"versionCode",&r.versionCode}, {"versionName",&r.versionName}, {"helperDexMode",&r.helperDexMode}, {"certificateSha256",&r.certificateSha256}, {"inputSha256",&r.inputSha256}, {"outputSha256",&r.outputSha256}}) set(env,out,pair.first,string(env,*pair.second));
     set(env,out,"patchedActivities",number(env,r.patchedActivities)); set(env,out,"trackedEntryCount",number(env,r.trackedEntryCount)); set(env,out,"elapsedMs",number(env,r.elapsedMs)); napi_value verified; checked(napi_get_boolean(env,r.v2Verified,&verified)); set(env,out,"v2Verified",verified); return out;
 }
 void deliverProgress(napi_env env, napi_value callback, void* context, void* data) {
@@ -88,7 +88,7 @@ napi_value launch(napi_env env, napi_callback_info info, bool fingerprintOnly) {
             napi_value helper=property(env,args[0],"runtimeHelperDex"); bool buffer=false; checked(napi_is_arraybuffer(env,helper,&buffer)); dock::require(buffer,"INPUT","runtimeHelperDex must be ArrayBuffer"); void* data=nullptr; size_t length=0; checked(napi_get_arraybuffer_info(env,helper,&data,&length)); dock::require(data&&length>=112&&length<=dock::kChunk,"INPUT","runtime helper size invalid"); auto* bytes=static_cast<uint8_t*>(data); job->options.runtimeHelperDex.assign(bytes,bytes+length);
             bool expected=false; dock::require(job->owner->busy.compare_exchange_strong(expected,true),"INPUT","one generation operation is already running",10005); busyOwned=true;
             if (argc > 1) { checked(napi_typeof(env,args[1],&type)); dock::require(type==napi_function||type==napi_undefined,"INPUT","onProgress must be a function"); if (type==napi_function) {
-                auto owner=std::make_unique<std::shared_ptr<Environment>>(job->owner); checked(napi_create_threadsafe_function(env,args[1],nullptr,string(env,"APK Dock progress"),32,1,owner.get(),finalizeProgress,owner.get(),deliverProgress,&job->progress)); owner.release();
+                auto owner=std::make_unique<std::shared_ptr<Environment>>(job->owner); checked(napi_create_threadsafe_function(env,args[1],nullptr,string(env,"APK Dock progress"),128,1,owner.get(),finalizeProgress,owner.get(),deliverProgress,&job->progress)); owner.release();
             } }
         }
         checked(napi_create_async_work(env,nullptr,string(env,fingerprintOnly?"APK identity":"APK generation"),execute,complete,job.get(),&job->work)); checked(napi_queue_async_work(env,job->work)); job.release();

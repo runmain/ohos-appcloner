@@ -54,6 +54,9 @@ public:
 class WriteFile {
     int fd_ = -1;
     uint64_t position_ = 0;
+    Bytes buffer_;
+    size_t buffered_ = 0;
+    void writeAll(const uint8_t* data, size_t count);
 public:
     explicit WriteFile(const std::string& path);
     ~WriteFile();
@@ -62,11 +65,13 @@ public:
     void write(const uint8_t* data, size_t count);
     void write(const Bytes& data) { write(data.data(), data.size()); }
     uint64_t position() const { return position_; }
+    void flush();
     void sync();
 };
 Bytes readFile(const std::string& path, size_t maximum);
 void atomicWrite(const std::string& path, const Bytes& data);
 void syncDirectory(const std::filesystem::path& path);
+void copyRange(const ReadFile& source, uint64_t offset, uint64_t count, WriteFile& target, Bytes& scratch);
 void copyRange(const ReadFile& source, uint64_t offset, uint64_t count, WriteFile& target);
 std::string fileSha256(const std::string& path);
 struct EntryDigest { uint64_t size; std::string sha256; };

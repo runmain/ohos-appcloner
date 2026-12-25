@@ -258,6 +258,7 @@ class CoreContractTests(unittest.TestCase):
         report = json.loads(r.stdout)
         self.assertEqual(report['packageName'], 'com.appcloner.fixture')
         self.assertEqual(report['versionCode'], '9')
+        self.assertEqual(report['versionName'], '1.0')
         self.assertEqual(report['patchedActivities'], 1)
         self.assertEqual(report['helperDexMode'], 'merged_primary')
         self.assertTrue(report['v2Verified'])
@@ -317,6 +318,59 @@ class CoreContractTests(unittest.TestCase):
         r = self.run_engine(p)
         self.assertNotEqual(r.returncode, 0)
         self.assertFalse((self.path / 'result.apk').exists())
+
+    def test_corrupt_stored_and_deflated_crc_are_rejected(self):
+        # Corrupt a STORED entry byte (resources.arsc) without updating CRC
+        raw_stored = bytearray(FIXTURE.read_bytes())
+        with zipfile.ZipFile(FIXTURE) as zf:
+            info = zf.getinfo('resources.arsc')
+            self.assertEqual(info.compress_type, zipfile.ZIP_STORED)
+            name_len, extra_len = struct.unpack_from('<HH', raw_stored, info.header_offset + 26)
+            data_pos = info.header_offset + 30 + name_len + extra_len
+            raw_stored[data_pos] ^= 0xff
+        bad_stored = self.path / 'bad-stored-crc.apk'
+        bad_stored.write_bytes(raw_stored)
+        self.assert_closed_failure(self.run_engine(bad_stored), 'crc')
+
+        # Corrupt a DEFLATED entry byte without updating CRC
+        deflated_src = self.path / 'with-deflated.apk'
+        with zipfile.ZipFile(FIXTURE) as orig, zipfile.ZipFile(deflated_src, 'w') as out:
+            for item in orig.infolist():
+                zi = copy.copy(item)
+                if item.filename == 'classes.dex':
+                    zi.compress_type = zipfile.ZIP_DEFLATED
+                out.writestr(zi, orig.read(item))
+        raw_deflated = bytearray(deflated_src.read_bytes())
+        with zipfile.ZipFile(deflated_src) as zf:
+            info = zf.getinfo('classes.dex')
+            self.assertEqual(info.compress_type, zipfile.ZIP_DEFLATED)
+            name_len, extra_len = struct.unpack_from('<HH', raw_deflated, info.header_offset + 26)
+            data_pos = info.header_offset + 30 + name_len + extra_len
+            raw_deflated[data_pos + info.compress_size // 2] ^= 0xff
+        bad_deflated = self.path / 'bad-deflated.apk'
+        bad_deflated.write_bytes(raw_deflated)
+        r = self.run_engine(bad_deflated)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertFalse((self.path / 'result.apk').exists())
+
+    def test_progress_events_cover_all_five_steps_monotonically(self):
+        r = self.run_engine(FIXTURE)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        events = []
+        for line in r.stderr.splitlines():
+            if line.startswith('[') and '/5] ' in line:
+                step = int(line[1:line.index('/5]')])
+                rest = line[line.index('] ') + 2:]
+                pct = int(rest[:rest.index('%')])
+                events.append((step, pct))
+        self.assertGreaterEqual(len(events), 6)
+        self.assertEqual(events[0][0], 1)
+        self.assertEqual(events[-1], (5, 100))
+        steps_seen = {s for s, _ in events}
+        self.assertEqual(steps_seen, {1, 2, 3, 4, 5})
+        for (s1, p1), (s2, p2) in zip(events, events[1:]):
+            self.assertLessEqual(s1, s2)
+            self.assertLessEqual(p1, p2)
 
 
 if __name__ == '__main__':

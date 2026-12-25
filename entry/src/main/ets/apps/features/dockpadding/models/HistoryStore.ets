@@ -42,6 +42,48 @@ export class HistoryStore {
     return stem + '-dock-' + ratioTenths.toString() + '-tenths.apk';
   }
 
+  static defaultExportName(sourceName: string, version: string): string {
+    const rawStem: string = sourceName.trim().replace(/\.apk$/i, '');
+    const cleanStem: string = rawStem
+      .replace(/[\/\\:*?"<>|\x00-\x1f]/g, '_')
+      .replace(/^\.+|\.+$/g, '')
+      .substring(0, 120);
+    const stem: string = cleanStem.length > 0 ? cleanStem : 'app';
+    const cleanVersion: string = version.trim()
+      .replace(/[\/\\:*?"<>|\x00-\x1f\s]/g, '_')
+      .replace(/^\.+|\.+$/g, '')
+      .substring(0, 40);
+    return cleanVersion.length > 0 ? stem + '.' + cleanVersion + '.apk' : stem + '.apk';
+  }
+
+  static defaultExportNameForItem(item: HistoryItem): string {
+    const vName: string = item.report.versionName !== undefined ? item.report.versionName.trim() : '';
+    const version: string = vName.length > 0 ? vName : item.report.versionCode;
+    return HistoryStore.defaultExportName(item.sourceName, version);
+  }
+
+  static normalizeExportName(rawName: string): string {
+    const trimmed: string = rawName.trim();
+    if (trimmed.length === 0) {
+      throw new Error('导出文件名不能为空');
+    }
+    if (trimmed === '.' || trimmed === '..' || trimmed.includes('..')) {
+      throw new Error('文件名不能包含 ".."');
+    }
+    if (/[\/\\:*?"<>|\x00-\x1f]/.test(trimmed)) {
+      throw new Error('文件名不能包含 / \\ : * ? " < > | 等非法字符');
+    }
+    const normalized: string = /\.apk$/i.test(trimmed) ? trimmed : trimmed + '.apk';
+    const stem: string = normalized.replace(/\.apk$/i, '').trim();
+    if (stem.length === 0 || stem === '.' || stem.startsWith('.')) {
+      throw new Error('请输入有效的 APK 文件名');
+    }
+    if (normalized.length > 180) {
+      throw new Error('文件名过长，请控制在 180 个字符以内');
+    }
+    return normalized;
+  }
+
   outputPath(id: string, fileName: string): string {
     if (!/^\d+-\d+$/.test(id) || !/^[A-Za-z0-9_\u4e00-\u9fa5.-]+\.apk$/.test(fileName)) {
       throw new Error('暂存文件身份无效');

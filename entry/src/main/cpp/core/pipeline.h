@@ -8,7 +8,7 @@ struct GenerateOptions {
     int ratioTenths = 0;
 };
 struct GenerateReport {
-    std::string outputApkPath, packageName, versionCode, helperDexMode, certificateSha256, inputSha256, outputSha256;
+    std::string outputApkPath, packageName, versionCode, versionName, helperDexMode, certificateSha256, inputSha256, outputSha256;
     uint32_t patchedActivities = 0, trackedEntryCount = 0;
     bool v2Verified = false;
     int64_t elapsedMs = 0;

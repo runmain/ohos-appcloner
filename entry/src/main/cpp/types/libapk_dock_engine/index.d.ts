@@ -20,6 +20,7 @@ export interface GenerateReport {
   outputApkPath: string;
   packageName: string;
   versionCode: string;
+  versionName?: string;
   patchedActivities: number;
   helperDexMode: 'merged_primary' | 'appended_dex';
   trackedEntryCount: number;

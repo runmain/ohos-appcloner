@@ -1,10 +1,11 @@
 import { AppDependencies } from './AppDependencies';
 import { GenerationState } from '../features/dockpadding/models/GenerationState';
-import { HistoryStore } from '../features/dockpadding/models/HistoryStore';
+import { HistoryItem, HistoryStore } from '../features/dockpadding/models/HistoryStore';
 import { ApkProcessor } from '../features/dockpadding/services/ApkProcessor';
 import { DockPaddingPage } from '../features/dockpadding/pages/DockPaddingPage';
 import { ExportPage } from '../features/dockpadding/pages/ExportPage';
 import { ProgressOverlay } from '../features/dockpadding/components/ProgressOverlay';
+import { ExportNameDialog } from '../features/dockpadding/components/ExportNameDialog';
 import { GenerationPhase } from '../../shared/contracts/DockPaddingContracts';
 import { AppColors, AppRadii, AppTypography } from '../theme/AppTheme';
 
@@ -14,7 +15,44 @@ struct MainShell {
   @Local state: GenerationState = new GenerationState();
   @Local history: HistoryStore = new HistoryStore(AppDependencies.context().filesDir);
   @Local currentTabIndex: number = 0;
+  @Local pendingExportItem: HistoryItem | undefined = undefined;
+  @Local exportFileNameInput: string = '';
+  @Local exportFileNameError: string = '';
   private processor: ApkProcessor = new ApkProcessor(AppDependencies.context(), this.state, this.history);
+
+  private openExportDialog(item: HistoryItem): void {
+    if (this.state.busy) {
+      return;
+    }
+    this.pendingExportItem = item;
+    this.exportFileNameInput = HistoryStore.defaultExportNameForItem(item);
+    this.exportFileNameError = '';
+  }
+
+  private updateExportFileName(nextValue: string): void {
+    this.exportFileNameInput = nextValue;
+    try {
+      HistoryStore.normalizeExportName(nextValue);
+      this.exportFileNameError = '';
+    } catch (error) {
+      this.exportFileNameError = (error as Error).message;
+    }
+  }
+
+  private confirmExportDialog(): void {
+    const item = this.pendingExportItem;
+    if (item === undefined) {
+      return;
+    }
+    try {
+      const normalized: string = HistoryStore.normalizeExportName(this.exportFileNameInput);
+      this.pendingExportItem = undefined;
+      this.exportFileNameError = '';
+      this.processor.exportItem(item, normalized);
+    } catch (error) {
+      this.exportFileNameError = (error as Error).message;
+    }
+  }
 
   aboutToAppear(): void {
     this.state.setRatio((AppDependencies.launch.ratioTenths / 10).toString());
@@ -126,7 +164,10 @@ struct MainShell {
               history: this.history,
               processor: this.processor,
               topAvoidHeight: 0,
-              bottomAvoidHeight: AppDependencies.safeArea.bottomAvoidHeight
+              bottomAvoidHeight: AppDependencies.safeArea.bottomAvoidHeight,
+              onRequestExport: (item: HistoryItem) => {
+                this.openExportDialog(item);
+              }
             })
           }
         }
@@ -143,13 +184,46 @@ struct MainShell {
         ProgressOverlay({
           step: this.state.step > 0 ? this.state.step : 1,
           percent: this.state.percent,
-          stageMessage: this.state.stageMessage.length > 0 ? this.state.stageMessage : '准备离线生成...'
+          stageMessage: this.state.stageMessage.length > 0 ? this.state.stageMessage : '准备离线生成...',
+          totalElapsedMs: this.state.totalElapsedMs,
+          stepElapsedList: [
+            this.state.stepElapsedMs(1),
+            this.state.stepElapsedMs(2),
+            this.state.stepElapsedMs(3),
+            this.state.stepElapsedMs(4),
+            this.state.stepElapsedMs(5)
+          ]
+        })
+      }
+
+      // Full-screen Export Filename Edit Dialog
+      if (this.pendingExportItem !== undefined) {
+        ExportNameDialog({
+          item: this.pendingExportItem,
+          value: this.exportFileNameInput,
+          errorText: this.exportFileNameError,
+          onValueChange: (val: string) => {
+            this.updateExportFileName(val);
+          },
+          onResetDefault: () => {
+            if (this.pendingExportItem !== undefined) {
+              this.updateExportFileName(HistoryStore.defaultExportNameForItem(this.pendingExportItem));
+            }
+          },
+          onCancel: () => {
+            this.pendingExportItem = undefined;
+            this.exportFileNameError = '';
+          },
+          onConfirm: () => {
+            this.confirmExportDialog();
+          }
         })
       }
     }
     .width('100%')
     .height('100%')
     .backgroundColor(AppColors.bgBase)
-    .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
+    .expandSafeArea([SafeAreaType.SYSTEM, SafeAreaType.CUTOUT],
+      [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM, SafeAreaEdge.START, SafeAreaEdge.END])
   }
 }

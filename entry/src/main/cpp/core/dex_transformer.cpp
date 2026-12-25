@@ -250,12 +250,14 @@ void readBack(const Bytes& bytes) {
 }
 }
 void validateDex(const Bytes& bytes) { DexView view(bytes); }
-DexResult transformDexes(ZipArchive& input, const Bytes& helper, int ratio, const std::string& work) {
+DexResult transformDexes(ZipArchive& input, const Bytes& helper, int ratio, const std::string& work, const ItemProgress& onItem) {
     require(ratio >= 0 && ratio <= 999, "DEX", "ratioTenths must be 0..999"); require(helper.size() <= kChunk, "DEX", "helper exceeds 1 MiB budget"); DexView helperView(helper); std::set<std::string> helperClasses; for (const auto& c : helperView.classes) helperClasses.insert(c.descriptor); require(helperClasses == std::set<std::string>{kRuntimeClass, kMathClass} && helperView.classes.size() == 2, "DEX", "runtime helper must define exactly the two approved classes");
     auto names = input.dexNames(); std::unordered_map<std::string, ClassMeta> graph;
+    const size_t totalWork = names.size() * 2;
     for (size_t i = 0; i < names.size(); ++i) {
         Bytes bytes = input.read(*input.find(names[i]), 128 * kChunk); DexView view(bytes, i);
         for (const auto& c : view.classes) { require(c.descriptor != kRuntimeClass && c.descriptor != kMathClass, "DEX", "already-patched APK must not be processed again"); require(graph.emplace(c.descriptor, c).second, "DEX", "duplicate cross-DEX class definition: " + c.descriptor); }
+        if (onItem) onItem(i + 1, totalWork);
     }
     auto isFrameworkActivity = [](const std::string& name) {
         static const std::set<std::string> kBases = {
@@ -280,15 +282,27 @@ DexResult transformDexes(ZipArchive& input, const Bytes& helper, int ratio, cons
     for (const auto& pair : graph) if (visit(pair.first) && !(pair.second.flags & (0x200 | 0x400)) && !isFrameworkActivity(pair.first)) activities[pair.second.dexIndex].insert(pair.first);
     DexResult result; bool appendHelper = false;
     for (size_t i = 0; i < names.size(); ++i) {
-        Bytes bytes = input.read(*input.find(names[i]), 128 * kChunk); bool merge = i == 0;
+        bool merge = i == 0;
+        if (activities[i].empty() && !merge) {
+            if (onItem) onItem(names.size() + i + 1, totalWork);
+            continue;
+        }
+        Bytes bytes = input.read(*input.find(names[i]), 128 * kChunk);
         if (merge && (u32(bytes, 56) >= 65535 || u32(bytes, 64) >= 65535 || u32(bytes, 72) >= 65535 || u32(bytes, 80) >= 65535 || u32(bytes, 88) >= 65535)) { merge = false; appendHelper = true; }
-        if (activities[i].empty() && !merge) continue;
+        if (activities[i].empty() && !merge) {
+            if (onItem) onItem(names.size() + i + 1, totalWork);
+            continue;
+        }
         BuiltDex built;
         try { built = buildDex(bytes, activities[i], merge ? &helper : nullptr, ratio); }
         catch (const HelperOverflow&) { require(i == 0, "DEX", "unexpected helper overflow"); appendHelper = true; merge = false; built = buildDex(bytes, activities[i], nullptr, ratio); }
         result.patchedActivities += built.patched;
-        if (!built.patched && !merge) continue;
+        if (!built.patched && !merge) {
+            if (onItem) onItem(names.size() + i + 1, totalWork);
+            continue;
+        }
         readBack(built.bytes); std::string path = work + "/" + names[i]; { WriteFile output(path); output.write(built.bytes); output.sync(); } result.replacements.emplace(names[i], path);
+        if (onItem) onItem(names.size() + i + 1, totalWork);
     }
     require(result.patchedActivities > 0, "DEX", "no Activity has a safely patchable onResume()V");
     if (appendHelper) { std::string name = "classes" + std::to_string(names.size() + 1) + ".dex", path = work + "/" + name; readBack(helper); { WriteFile output(path); output.write(helper); output.sync(); } result.replacements.emplace(name, path); result.helperDexMode = "appended_dex"; }

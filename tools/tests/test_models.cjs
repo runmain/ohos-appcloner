@@ -102,6 +102,49 @@ state.fail('verified failure');
 assert.equal(state.report, undefined);
 assert.equal(state.canGenerate, true);
 cases++;
+
+// Per-step & total elapsed time tracking contracts
+assert.equal(GenerationState.formatDuration(-1), '--');
+assert.equal(GenerationState.formatDuration(0), '0.0s');
+assert.equal(GenerationState.formatDuration(1250), '1.3s');
+assert.equal(GenerationState.formatDuration(65000), '1m 05s');
+const timed = new GenerationState();
+timed.acceptInput(input);
+timed.beginGeneration(1000);
+assert.equal(timed.totalElapsedMs, 0);
+assert.equal(timed.stepElapsedMs(1), 0);
+assert.equal(timed.stepElapsedMs(2), -1);
+timed.tick(1500);
+assert.equal(timed.totalElapsedMs, 500);
+assert.equal(timed.stepElapsedMs(1), 500);
+// Clock skew backwards must never produce negative elapsed time
+timed.tick(1200);
+assert.equal(timed.totalElapsedMs, 500);
+timed.progress({ step: 1, totalSteps: 5, percent: 10, message: 'precheck' }, 1800);
+assert.equal(timed.stepElapsedMs(1), 800);
+timed.progress({ step: 2, totalSteps: 5, percent: 25, message: 'dex' }, 2500);
+assert.equal(timed.stepElapsedMs(1), 1500);
+assert.equal(timed.stepElapsedMs(2), 0);
+timed.tick(3100);
+assert.equal(timed.stepElapsedMs(1), 1500);
+assert.equal(timed.stepElapsedMs(2), 600);
+assert.equal(timed.totalElapsedMs, 2100);
+timed.progress({ step: 3, totalSteps: 5, percent: 50, message: 'repack' }, 3500);
+assert.equal(timed.stepElapsedMs(2), 1000);
+timed.progress({ step: 4, totalSteps: 5, percent: 70, message: 'sign' }, 4100);
+assert.equal(timed.stepElapsedMs(3), 600);
+timed.progress({ step: 5, totalSteps: 5, percent: 90, message: 'verify' }, 4700);
+assert.equal(timed.stepElapsedMs(4), 600);
+timed.ready(report, 5200);
+assert.equal(timed.stepElapsedMs(5), 500);
+assert.equal(timed.totalElapsedMs, 4200);
+// Ticks after completion must be ignored
+timed.tick(9999);
+assert.equal(timed.totalElapsedMs, 4200);
+assert.equal(timed.stepElapsedMs(5), 500);
+assert.equal(timed.stepElapsedMs(0), -1);
+assert.equal(timed.stepElapsedMs(6), -1);
+cases++;
 const history = new HistoryStore('/files');
 history.load();
 files.set(report.outputApkPath, 'verified test APK bytes');
@@ -125,6 +168,20 @@ assert.equal(files.has(report.outputApkPath), false);
 assert.equal(files.has('/files/staging/123-1/history.json'), false);
 assert.equal(files.has('/files/apk_dock_padding_v1.der'), true);
 assert.equal(history.items.length, 0);
+cases++;
+
+// Default export filename (<source>.<version>.apk) & user-editable filename validation contracts
+assert.equal(HistoryStore.defaultExportName('baidumap.apk', '22.2.1'), 'baidumap.22.2.1.apk');
+assert.equal(HistoryStore.defaultExportName('baidumap.APK', '1655'), 'baidumap.1655.apk');
+assert.equal(HistoryStore.defaultExportName('baidumap.apk', ''), 'baidumap.apk');
+assert.equal(HistoryStore.defaultExportName('百度地图.apk', '22.2.1'), '百度地图.22.2.1.apk');
+assert.equal(HistoryStore.defaultExportName('bad/name:1.apk', '1.0/beta'), 'bad_name_1.1.0_beta.apk');
+assert.equal(HistoryStore.normalizeExportName('custom_map'), 'custom_map.apk');
+assert.equal(HistoryStore.normalizeExportName('  baidumap.22.2.1.apk  '), 'baidumap.22.2.1.apk');
+assert.equal(HistoryStore.normalizeExportName('车机导航.v2.APK'), '车机导航.v2.APK');
+for (const bad of ['', '   ', '.apk', '..', '../escape.apk', 'dir/file.apk', 'dir\\file.apk', 'a:b.apk', 'a*b.apk', 'a?b.apk', 'a"b.apk', 'a<b.apk', 'a>b.apk', 'a|b.apk']) {
+  assert.throws(() => HistoryStore.normalizeExportName(bad), bad);
+}
 cases++;
 console.log(JSON.stringify({ passed: true, cases, ratioCases: 29,
   modelContracts: ['RatioParser', 'GenerationState', 'HistoryStore'],
