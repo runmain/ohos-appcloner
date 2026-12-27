@@ -9,7 +9,7 @@ export class GenerationState {
   @Trace ratioText: string = '10';
   @Trace ratioTenths: number = 100;
   @Trace ratioError: string = '';
-  @Trace skipNativeLibraries: boolean = false;
+  @Trace skipNativeLibraries: boolean = true;
   @Trace step: number = 0;
   @Trace percent: number = 0;
   @Trace stageMessage: string = '';

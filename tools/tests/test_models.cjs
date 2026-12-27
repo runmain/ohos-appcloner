@@ -67,7 +67,7 @@ const report = { outputApkPath: '/files/staging/123-1/test-dock-100-tenths.apk',
   protectedContentSha256: 'e'.repeat(64), protectedEntryCount: 5,
   skipNativeLibraries: false, nativeLibrariesPreserved: 1 };
 const state = new GenerationState();
-assert.equal(state.skipNativeLibraries, false);
+assert.equal(state.skipNativeLibraries, true);
 state.setSkipNativeLibraries(true);
 assert.equal(state.skipNativeLibraries, true);
 assert.equal(state.canGenerate, false);

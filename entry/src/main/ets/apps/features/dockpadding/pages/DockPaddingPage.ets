@@ -71,7 +71,7 @@ export struct DockPaddingPage {
                     .fontSize(AppTypography.body)
                     .fontWeight(FontWeight.Medium)
                     .fontColor(AppColors.textPrimary)
-                  Text('开启后不改造 SO 文件；所有本地库仍保留在输出 APK 中。')
+                  Text('默认开启：不改造 SO 文件；所有本地库仍保留在输出 APK 中。')
                     .fontSize(AppTypography.caption)
                     .lineHeight(18)
                     .fontColor(AppColors.textSecondary)
