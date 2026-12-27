@@ -10,11 +10,14 @@ import tempfile
 import unittest
 import zipfile
 import zlib
+import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[2]
 CLI = Path(os.environ.get('DOCK_CLI', ROOT / '.build/native_cli'))
 FIXTURE = ROOT / '.build/fixture/fixture.apk'
+FIXTURE_FALLBACK = ROOT / '.build/fixture/fixture-fallback.apk'
 HELPER = ROOT / 'entry/src/main/resources/rawfile/runtime_helper.dex'
+BAIDU = Path('/Users/runmain/Downloads/BaiduMapForAuto_AndroidPhone_x640001.apk')
 
 
 class CoreContractTests(unittest.TestCase):
@@ -25,14 +28,81 @@ class CoreContractTests(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def run_engine(self, source, ratio=100, output=None):
-        return subprocess.run([str(CLI), str(source), str(output or self.path / 'result.apk'),
-                               str(ratio), str(HELPER), str(self.path / 'identity.der')],
+    def run_engine(self, source, ratio=100, output=None, skip_native=False):
+        command = [str(CLI), str(source), str(output or self.path / 'result.apk'),
+                   str(ratio), str(HELPER), str(self.path / 'identity.der'),
+                   str(self.path / 'work')]
+        if skip_native:
+            command.append('1')
+        return subprocess.run(command,
                               capture_output=True, text=True)
 
-    def rewrite_fixture(self, name, replacements=None, additional=None):
+    def test_skip_native_libraries_preserves_all_so_entries_and_reports_count(self):
+        result = self.run_engine(FIXTURE, skip_native=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertTrue(report['skipNativeLibraries'])
+        self.assertEqual(report['nativeLibrariesPreserved'], 1)
+        output = self.path / 'result.apk'
+        with zipfile.ZipFile(FIXTURE) as source, zipfile.ZipFile(output) as generated:
+            source_native = {item.filename for item in source.infolist()
+                             if item.filename.startswith('lib/') and item.filename.endswith('.so')}
+            output_native = {item.filename for item in generated.infolist()
+                             if item.filename.startswith('lib/') and item.filename.endswith('.so')}
+            self.assertEqual(output_native, source_native)
+            for name in source_native:
+                self.assertEqual(generated.read(name), source.read(name), name)
+
+    def test_native_libraries_multiple_abis_and_empty_set(self):
+        for count in (0, 2):
+            original = self.path / ('input-%d.apk' % count)
+            with zipfile.ZipFile(FIXTURE) as src, zipfile.ZipFile(original, 'w') as dst:
+                for item in src.infolist():
+                    if not item.filename.endswith('.so'):
+                        dst.writestr(copy.copy(item), src.read(item))
+                if count:
+                    dst.writestr('lib/arm64-v8a/libsame.so', b'arm64' * 256, zipfile.ZIP_STORED)
+                    dst.writestr('lib/x86/libsame.so', b'x86' * 512, zipfile.ZIP_DEFLATED)
+            for mode in (False, True):
+                with self.subTest(count=count, skip=mode):
+                    output = self.path / ('result-%d-%d.apk' % (count, mode))
+                    result = self.run_engine(original, output=output, skip_native=mode)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    report = json.loads(result.stdout)
+                    self.assertEqual(report['nativeLibrariesPreserved'], count)
+                    self.assertEqual(report['skipNativeLibraries'], mode)
+                    with zipfile.ZipFile(original) as src, zipfile.ZipFile(output) as dst:
+                        libs = lambda archive: {n: archive.read(n) for n in archive.namelist()
+                                                if n.startswith('lib/') and n.endswith('.so')}
+                        self.assertEqual(libs(src), libs(dst))
+
+    def test_skip_native_libraries_preserves_non_native_protected_entries(self):
+        result = self.run_engine(FIXTURE, skip_native=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        with zipfile.ZipFile(FIXTURE) as source, zipfile.ZipFile(self.path / 'result.apk') as generated:
+            for item in source.infolist():
+                if item.filename.startswith('lib/') and item.filename.endswith('.so'):
+                    continue
+                if item.filename.startswith('classes') and item.filename.endswith('.dex'):
+                    continue
+                if item.filename in ('META-INF/OLD.SF', 'META-INF/OLD.RSA', 'META-INF/MANIFEST.MF'):
+                    continue
+                self.assertIn(item.filename, generated.namelist())
+                self.assertEqual(source.read(item), generated.read(item.filename), item.filename)
+
+    def test_native_libraries_remain_when_skip_option_is_off(self):
+        result = self.run_engine(FIXTURE)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertFalse(report['skipNativeLibraries'])
+        self.assertEqual(report['nativeLibrariesPreserved'], 1)
+        with zipfile.ZipFile(FIXTURE) as source, zipfile.ZipFile(self.path / 'result.apk') as generated:
+            self.assertEqual(generated.read('lib/arm64-v8a/libfixture.so'),
+                             source.read('lib/arm64-v8a/libfixture.so'))
+
+    def rewrite_fixture(self, name, replacements=None, additional=None, source_path=FIXTURE):
         result = self.path / name
-        with zipfile.ZipFile(FIXTURE) as source, zipfile.ZipFile(result, 'w') as output:
+        with zipfile.ZipFile(source_path) as source, zipfile.ZipFile(result, 'w') as output:
             for item in source.infolist():
                 data = (replacements or {}).get(item.filename, source.read(item))
                 output.writestr(copy.copy(item), data)
@@ -61,6 +131,24 @@ class CoreContractTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(text, result.stderr.lower())
         self.assertFalse((self.path / 'result.apk').exists())
+
+    def test_permission_fixture_manifest_declares_supported_capabilities(self):
+        android = '{http://schemas.android.com/apk/res/android}'
+        root = ET.parse(ROOT / 'tools/fixtures/AndroidManifest.xml').getroot()
+        permissions = {item.attrib.get(android + 'name') for item in root.findall('uses-permission')}
+        self.assertTrue({
+            'android.permission.INTERNET',
+            'android.permission.ACCESS_COARSE_LOCATION',
+            'android.permission.ACCESS_FINE_LOCATION',
+            'android.permission.SYSTEM_ALERT_WINDOW',
+            'android.permission.CAMERA',
+            'android.permission.RECORD_AUDIO',
+            'android.permission.FOREGROUND_SERVICE',
+            'android.permission.POST_NOTIFICATIONS',
+        } <= permissions)
+        activity = root.find('./application/activity')
+        self.assertIsNotNone(activity)
+        self.assertEqual(activity.attrib.get(android + 'supportsPictureInPicture'), 'true')
 
     def test_duplicate_cross_dex_class_is_rejected(self):
         with zipfile.ZipFile(FIXTURE) as source:
@@ -202,7 +290,7 @@ class CoreContractTests(unittest.TestCase):
         self.assert_closed_failure(self.run_engine(apk), 'axml')
 
     def test_final_on_resume_is_rejected(self):
-        with zipfile.ZipFile(FIXTURE) as source:
+        with zipfile.ZipFile(FIXTURE_FALLBACK) as source:
             dex = bytearray(source.read('classes.dex'))
         count, offset = struct.unpack_from('<II', dex, 56)
         strings = []
@@ -240,7 +328,7 @@ class CoreContractTests(unittest.TestCase):
                         dex[flags_at] = flags | 0x10
                         changed = True
         self.assertTrue(changed)
-        apk = self.rewrite_fixture('final-method.apk', {'classes.dex': self.repair_dex_integrity(dex)})
+        apk = self.rewrite_fixture('final-method.apk', {'classes.dex': self.repair_dex_integrity(dex)}, source_path=FIXTURE_FALLBACK)
         self.assert_closed_failure(self.run_engine(apk), 'unsafe final/native/abstract/static')
 
     @staticmethod
@@ -259,14 +347,24 @@ class CoreContractTests(unittest.TestCase):
         self.assertEqual(report['packageName'], 'com.appcloner.fixture')
         self.assertEqual(report['versionCode'], '9')
         self.assertEqual(report['versionName'], '1.0')
-        self.assertEqual(report['patchedActivities'], 1)
+        self.assertEqual(report['patchedApplication'], 1)
+        self.assertEqual(report['patchedActivities'], 0)
+        self.assertNotIn('patchedSignatureReads', report)
         self.assertEqual(report['helperDexMode'], 'merged_primary')
         self.assertTrue(report['v2Verified'])
+        self.assertTrue(report['manifestVerified'])
+        self.assertRegex(report['manifestSha256'], r'^[0-9a-f]{64}$')
+        with zipfile.ZipFile(FIXTURE) as source:
+            data = source.read('AndroidManifest.xml')
+            self.assertEqual(report['manifestBytes'], len(data))
+            self.assertEqual(report['manifestSha256'], hashlib.sha256(data).hexdigest())
+        self.assertRegex(report['protectedContentSha256'], r'^[0-9a-f]{64}$')
+        self.assertGreaterEqual(report['protectedEntryCount'], 5)
         self.assertEqual(len(report['certificateSha256']), 64)
         output = self.path / 'result.apk'
         with zipfile.ZipFile(FIXTURE) as a, zipfile.ZipFile(output) as b:
             self.assertEqual(a.read('AndroidManifest.xml'), b.read('AndroidManifest.xml'))
-            for n in ['res/raw/protected.bin', 'lib/arm64-v8a/libfixture.so', 'META-INF/services/preserved']:
+            for n in ['res/raw/protected.bin', 'assets/protected.bin', 'lib/arm64-v8a/libfixture.so', 'META-INF/services/preserved']:
                 self.assertEqual(a.read(n), b.read(n))
             self.assertNotEqual(a.read('classes.dex'), b.read('classes.dex'))
             self.assertNotIn('META-INF/OLD.SF', b.namelist())
@@ -279,6 +377,24 @@ class CoreContractTests(unittest.TestCase):
                     f.seek(i.header_offset + 26)
                     name, extra = struct.unpack('<HH', f.read(4))
                 self.assertEqual((i.header_offset + 30 + name + extra) % align, 0)
+
+    def test_fallback_fixture_uses_activity_on_resume(self):
+        result = self.run_engine(FIXTURE_FALLBACK)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(report['patchedApplication'], 0)
+        self.assertEqual(report['patchedActivities'], 1)
+        self.assertEqual(report['helperDexMode'], 'merged_primary')
+
+    @unittest.skipUnless(BAIDU.exists(), 'Baidu sample APK is not available')
+    def test_baidu_export_keeps_runtime_injection_and_source_certificate_asset(self):
+        result = self.run_engine(BAIDU)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertGreater(report['patchedApplication'] + report['patchedActivities'], 0)
+        self.assertNotIn('patchedSignatureReads', report)
+        with zipfile.ZipFile(self.path / 'result.apk') as generated:
+            self.assertIn('assets/dockpadding/original_cert.rsa', generated.namelist())
 
     def test_ratio_boundaries_fail_without_output(self):
         for ratio in [-1, 1000, '1.5', '+100', 'not-a-ratio']:

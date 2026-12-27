@@ -14,18 +14,20 @@ TARGET="$ROOT/entry/src/main/resources/rawfile"
 mkdir -p "$WORK/classes" "$WORK/dex" "$TARGET"
 "$JAVAC" --release 11 -Xlint:all -Werror -classpath "$JAR" -d "$WORK/classes" \
   "$ROOT/tools/runtime/com/appcloner/dockpadding/core/DockPaddingMath.java" \
-  "$ROOT/tools/runtime/com/appcloner/dockpadding/runtime/DockPaddingRuntime.java"
+  "$ROOT/tools/runtime/com/appcloner/dockpadding/runtime/DockPaddingRuntime.java" \
+  "$ROOT/tools/runtime/com/appcloner/dockpadding/runtime/SignatureCompatibilityRuntime.java"
 "$BT/d8" --min-api 28 --lib "$JAR" --output "$WORK/dex" \
   "$WORK/classes/com/appcloner/dockpadding/core/DockPaddingMath.class" \
-  "$WORK/classes/com/appcloner/dockpadding/runtime/DockPaddingRuntime.class"
+  "$WORK/classes/com/appcloner/dockpadding/runtime/DockPaddingRuntime.class" \
+  "$WORK/classes/com/appcloner/dockpadding/runtime/SignatureCompatibilityRuntime.class"
 python3 - "$WORK/dex/classes.dex" "$TARGET/runtime_helper.dex" <<'PY'
 import hashlib, json, pathlib, struct, sys
 source, target = map(pathlib.Path, sys.argv[1:])
 data = source.read_bytes()
 assert data[:8] in (b'dex\n035\0', b'dex\n038\0', b'dex\n039\0'), 'unsupported helper DEX'
-assert struct.unpack_from('<I', data, 96)[0] == 2, 'helper must define exactly two classes'
+assert struct.unpack_from('<I', data, 96)[0] == 3, 'helper must define exactly three classes'
 target.write_bytes(data)
-manifest = {'minApi': 28, 'classes': 2, 'sha256': hashlib.sha256(data).hexdigest(), 'bytes': len(data)}
+manifest = {'minApi': 28, 'classes': 3, 'sha256': hashlib.sha256(data).hexdigest(), 'bytes': len(data)}
 target.with_suffix('.json').write_text(json.dumps(manifest, indent=2) + '\n')
 print(json.dumps(manifest))
 PY

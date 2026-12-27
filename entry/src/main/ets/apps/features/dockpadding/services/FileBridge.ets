@@ -2,11 +2,15 @@ import { common } from '@kit.AbilityKit';
 import { fileIo, picker, statfs } from '@kit.CoreFileKit';
 import { taskpool } from '@kit.ArkTS';
 import { BusinessError } from '@kit.BasicServicesKit';
-import { ImportedApk } from '../../../../shared/contracts/DockPaddingContracts';
+import { ExportResult, ImportedApk } from '../../../../shared/contracts/DockPaddingContracts';
 import { FileOps } from '../../../../shared/contracts/FileOps';
+import { cryptoFramework } from '@kit.CryptoArchitectureKit';
 
 @Concurrent
-function copyInChunks(source: string, target: string, exporting: boolean): number {
+function copyInChunks(source: string, target: string, exporting: boolean, expectedSha256: string): ExportResult {
+  if (exporting && !/^[0-9a-f]{64}$/.test(expectedSha256)) {
+    throw new Error('缺少生成时的文件摘要，请重新生成 APK');
+  }
   if (source === target) {
     throw new Error('原始文件与输出路径必须不同');
   }
@@ -14,6 +18,14 @@ function copyInChunks(source: string, target: string, exporting: boolean): numbe
   let output: fileIo.File | undefined = undefined;
   let owned: boolean = false;
   try {
+    let sourceDigest: cryptoFramework.Md | undefined = undefined;
+    if (exporting) {
+      if (canIUse('SystemCapability.Security.CryptoFramework.MessageDigest')) {
+        sourceDigest = cryptoFramework.createMd('SHA256');
+      } else {
+        throw new Error('设备不支持 SHA-256 摘要，无法校验导出文件');
+      }
+    }
     input = fileIo.openSync(source, fileIo.OpenMode.READ_ONLY);
     if (!exporting && fileIo.accessSync(target)) {
       throw new Error('独占导入路径已存在');
@@ -29,6 +41,12 @@ function copyInChunks(source: string, target: string, exporting: boolean): numbe
       if (read === 0) {
         break;
       }
+      if (total + read > sourceSize) {
+        throw new Error('文件大小在拷贝期间发生变化');
+      }
+      if (sourceDigest !== undefined) {
+        sourceDigest.updateSync({ data: new Uint8Array(buffer, 0, read) });
+      }
       let offset: number = 0;
       while (offset < read) {
         const written: number = fileIo.writeSync(output.fd, buffer.slice(offset, read));
@@ -43,18 +61,72 @@ function copyInChunks(source: string, target: string, exporting: boolean): numbe
     if (total !== sourceSize || fileIo.statSync(input.fd).size !== sourceSize || fileIo.statSync(output.fd).size !== total) {
       throw new Error('文件大小在拷贝期间发生变化');
     }
-    return total;
+    const writer = output;
+    output = undefined;
+    FileOps.close(writer);
+    if (sourceDigest === undefined) {
+      return { status: 'verified', bytes: total, sha256: '', elapsedMs: 0 };
+    }
+    const sourceSha256 = Array.from(sourceDigest.digestSync().data)
+      .map((value: number) => value.toString(16).padStart(2, '0')).join('');
+    if (sourceSha256 !== expectedSha256) {
+      throw new Error('暂存 APK 与生成时 SHA-256 不一致');
+    }
+
+    const started: number = Date.now();
+    let verifyInput: fileIo.File | undefined = undefined;
+    try {
+      verifyInput = fileIo.openSync(target, fileIo.OpenMode.READ_ONLY);
+    } catch (error) {
+      if ((error as BusinessError).code === 13900012) {
+        return { status: 'written_unverified', bytes: total, sha256: sourceSha256, elapsedMs: Math.max(0, Date.now() - started) };
+      }
+      throw new Error('无法打开已写入的 APK 进行回读，请另选位置重试');
+    }
+    try {
+      const verifySize: number = fileIo.statSync(verifyInput.fd).size;
+      let verifyDigest: cryptoFramework.Md;
+      if (canIUse('SystemCapability.Security.CryptoFramework.MessageDigest')) {
+        verifyDigest = cryptoFramework.createMd('SHA256');
+      } else {
+        throw new Error('设备不支持 SHA-256 回读校验');
+      }
+      let verifiedBytes: number = 0;
+      while (true) {
+        const read: number = fileIo.readSync(verifyInput.fd, buffer);
+        if (read === 0) {
+          break;
+        }
+        if (verifiedBytes + read > total) {
+          throw new Error('导出文件回读长度超出预期');
+        }
+        verifyDigest.updateSync({ data: new Uint8Array(buffer, 0, read) });
+        verifiedBytes += read;
+      }
+      const readBackSha256: string = Array.from(verifyDigest.digestSync().data)
+        .map((value: number) => value.toString(16).padStart(2, '0')).join('');
+      if (verifiedBytes !== total || verifySize !== total || fileIo.statSync(verifyInput.fd).size !== total ||
+        readBackSha256 !== expectedSha256) {
+        throw new Error('导出文件回读 SHA-256 或字节数不一致');
+      }
+      return { status: 'verified', bytes: total, sha256: readBackSha256, elapsedMs: Math.max(0, Date.now() - started) };
+    } finally {
+      FileOps.close(verifyInput);
+    }
   } catch (error) {
     if (owned && FileOps.exists(target)) {
       FileOps.unlink(target);
     }
     throw new Error((error as BusinessError).message);
   } finally {
-    if (input !== undefined) {
-      FileOps.close(input);
-    }
-    if (output !== undefined) {
-      FileOps.close(output);
+    try {
+      if (output !== undefined) {
+        FileOps.close(output);
+      }
+    } finally {
+      if (input !== undefined) {
+        FileOps.close(input);
+      }
     }
   }
 }
@@ -86,7 +158,7 @@ export class FileBridge {
     try {
       const input = fileIo.openSync(uri, fileIo.OpenMode.READ_ONLY);
       try {
-      size = fileIo.statSync(input.fd).size;
+        size = fileIo.statSync(input.fd).size;
       } finally {
         FileOps.close(input);
       }
@@ -99,9 +171,9 @@ export class FileBridge {
     FileOps.mkdir(dir);
     const path: string = dir + '/source.apk';
     try {
-      const task = new taskpool.Task(copyInChunks, uri, path, false);
-      const copied: number = await taskpool.execute(task) as number;
-      return { displayName: name, sandboxPath: path, byteSize: copied, importId: id };
+      const task = new taskpool.Task(copyInChunks, uri, path, false, '');
+      const copied: ExportResult = await taskpool.execute(task) as ExportResult;
+      return { displayName: name, sandboxPath: path, byteSize: copied.bytes, importId: id };
     } catch (error) {
       throw new Error((error as BusinessError).message);
     }
@@ -140,16 +212,21 @@ export class FileBridge {
     }
   }
 
-  async exportApk(path: string, fileName: string): Promise<boolean> {
+  async exportApk(path: string, fileName: string, expectedSha256: string): Promise<ExportResult | undefined> {
     const documentPicker = new picker.DocumentViewPicker(this.context);
+    if (!/^[0-9a-f]{64}$/.test(expectedSha256)) {
+      throw new Error('暂存包缺少摘要，请重新生成');
+    }
+    if (!canIUse('SystemCapability.Security.CryptoFramework.MessageDigest')) {
+      throw new Error('设备不支持 SHA-256 摘要，无法校验导出文件');
+    }
     const targets: string[] = await documentPicker.save({ newFileNames: [fileName], fileSuffixChoices: ['APK|.apk'] });
     if (targets.length === 0) {
-      return false;
+      return undefined;
     }
     try {
-      const task = new taskpool.Task(copyInChunks, path, targets[0], true);
-      await taskpool.execute(task);
-      return true;
+      const task = new taskpool.Task(copyInChunks, path, targets[0], true, expectedSha256);
+      return await taskpool.execute(task) as ExportResult;
     } catch (error) {
       throw new Error((error as BusinessError).message);
     }

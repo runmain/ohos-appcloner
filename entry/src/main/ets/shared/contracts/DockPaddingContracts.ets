@@ -32,8 +32,22 @@ export interface HistoryMetadata {
   sourceName: string;
   ratioTenths: number;
   createdAt: number;
-  exported: boolean;
+  exported?: boolean;
+  exportStatus?: ExportStatus;
+  integrityStatus?: IntegrityStatus;
+  hasVerifiedExport?: boolean;
+  readbackMs?: number;
   report: GenerateReport;
+}
+
+export type ExportStatus = 'not_exported' | 'verified' | 'written_unverified' | 'failed';
+export type IntegrityStatus = 'verified' | 'legacy_unverified';
+
+export interface ExportResult {
+  status: 'verified' | 'written_unverified';
+  bytes: number;
+  sha256: string;
+  elapsedMs: number;
 }
 
 export interface LaunchInput {

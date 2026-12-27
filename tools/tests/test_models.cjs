@@ -62,8 +62,14 @@ const input = { displayName: 'test.apk', sandboxPath: '/cache/input/test.apk', b
 const report = { outputApkPath: '/files/staging/123-1/test-dock-100-tenths.apk',
   packageName: 'com.appcloner.fixture', versionCode: '9', helperDexMode: 'merged_primary',
   certificateSha256: 'a'.repeat(64), inputSha256: 'b'.repeat(64), outputSha256: 'c'.repeat(64),
-  patchedActivities: 1, trackedEntryCount: 3, elapsedMs: 12, v2Verified: true };
+  patchedActivities: 1, patchedApplication: 0, trackedEntryCount: 3, elapsedMs: 12, v2Verified: true,
+  manifestSha256: 'd'.repeat(64), manifestBytes: 8192, manifestVerified: true,
+  protectedContentSha256: 'e'.repeat(64), protectedEntryCount: 5,
+  skipNativeLibraries: false, nativeLibrariesPreserved: 1 };
 const state = new GenerationState();
+assert.equal(state.skipNativeLibraries, false);
+state.setSkipNativeLibraries(true);
+assert.equal(state.skipNativeLibraries, true);
 assert.equal(state.canGenerate, false);
 state.acceptInput(input);
 assert.equal(state.canGenerate, true);
@@ -72,10 +78,14 @@ assert.equal(state.canGenerate, false);
 state.setRatio('10');
 state.beginImport();
 state.setRatio('15');
+state.setSkipNativeLibraries(false);
 assert.equal(state.ratioTenths, 100);
+assert.equal(state.skipNativeLibraries, true);
 assert.equal(state.busy, true);
 state.cancelImport();
 assert.equal(state.phase, 'prepared');
+state.setSkipNativeLibraries(false);
+assert.equal(state.skipNativeLibraries, false);
 state.beginGeneration();
 assert.equal(state.busy, true);
 assert.equal(state.canGenerate, false);
@@ -89,7 +99,7 @@ for (const event of [{ step: 1, totalSteps: 5, percent: 25 },
 }
 assert.throws(() => state.ready({ ...report, v2Verified: false }));
 assert.throws(() => state.ready({ ...report, certificateSha256: 'bad' }));
-assert.throws(() => state.ready({ ...report, patchedActivities: 0 }));
+assert.throws(() => state.ready({ ...report, patchedActivities: 0, patchedApplication: 0 }));
 state.ready(report);
 assert.equal(state.phase, 'ready');
 assert.equal(state.percent, 100);
@@ -148,16 +158,24 @@ cases++;
 const history = new HistoryStore('/files');
 history.load();
 files.set(report.outputApkPath, 'verified test APK bytes');
+const incompleteIntegrityReport = { ...report };
+incompleteIntegrityReport.outputApkPath = '/files/staging/122-1/test-dock-100-tenths.apk';
+delete incompleteIntegrityReport.manifestSha256;
+delete incompleteIntegrityReport.manifestVerified;
+delete incompleteIntegrityReport.protectedContentSha256;
+files.set(incompleteIntegrityReport.outputApkPath, 'verified test APK bytes');
+assert.throws(() => history.add('122-1', 'test.apk', 100, incompleteIntegrityReport), /integrity|manifest/i,
+  'history must reject reports without verified manifest/protected-content integrity');
 const item = history.add('123-1', 'test.apk', 100, report);
-assert.equal(item.exported, false);
+assert.equal(item.exportStatus, 'not_exported');
 assert.equal(JSON.parse(files.get('/files/staging/123-1/history.json')).report.v2Verified, true);
-history.markExported(item);
-assert.equal(JSON.parse(files.get('/files/staging/123-1/history.json')).exported, true);
+history.markExportVerified(item);
+assert.equal(JSON.parse(files.get('/files/staging/123-1/history.json')).exportStatus, 'verified');
 files.set('/files/staging/124-1/history.json', '{incomplete');
 files.set('/files/staging/125-1/history.json', JSON.stringify({ id: '125-1', schemaVersion: 0 }));
 history.load();
 assert.equal(history.items.length, 1);
-assert.equal(history.items[0].exported, true);
+assert.equal(history.items[0].exportStatus, 'verified');
 assert.throws(() => history.add('126-1', 'test.apk', 100, { ...report, v2Verified: false }));
 assert.equal(files.has('/files/staging/126-1/history.json'), false);
 assert.throws(() => history.outputPath('../escape', 'test.apk'));
@@ -168,6 +186,29 @@ assert.equal(files.has(report.outputApkPath), false);
 assert.equal(files.has('/files/staging/123-1/history.json'), false);
 assert.equal(files.has('/files/apk_dock_padding_v1.der'), true);
 assert.equal(history.items.length, 0);
+const skippedReport = { ...report, outputApkPath: '/files/staging/127-1/test-dock-100-tenths.apk',
+  skipNativeLibraries: true, nativeLibrariesPreserved: 34 };
+files.set(skippedReport.outputApkPath, 'APK with preserved native libraries');
+history.add('127-1', 'test.apk', 100, skippedReport);
+assert.equal(JSON.parse(files.get('/files/staging/127-1/history.json')).report.skipNativeLibraries, true);
+assert.equal(JSON.parse(files.get('/files/staging/127-1/history.json')).report.nativeLibrariesPreserved, 34);
+const oldNativeRecord = JSON.parse(files.get('/files/staging/127-1/history.json'));
+delete oldNativeRecord.report.nativeLibrariesPreserved;
+oldNativeRecord.report.skippedNativeLibraries = 34;
+files.set('/files/staging/127-1/history.json', JSON.stringify(oldNativeRecord));
+const legacyNativeHistory = new HistoryStore('/files');
+legacyNativeHistory.load();
+assert.equal(legacyNativeHistory.items.some(item => item.id === '127-1'), false);
+assert.equal(files.has(skippedReport.outputApkPath), true);
+for (const count of [-1, 1.5, null, '34']) {
+  assert.throws(() => history.add('127-1', 'test.apk', 100, { ...skippedReport, nativeLibrariesPreserved: count }));
+}
+cases++;
+
+const generationPage = fs.readFileSync(path.join(root,
+  'entry/src/main/ets/apps/features/dockpadding/pages/DockPaddingPage.ets'), 'utf8');
+assert.match(generationPage, /skip-native-libraries-toggle/);
+assert.match(generationPage, /setSkipNativeLibraries\(enabled\)/);
 cases++;
 
 // Default export filename (<source>.<version>.apk) & user-editable filename validation contracts

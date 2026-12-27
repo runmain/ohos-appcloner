@@ -107,6 +107,7 @@ export class ApkProcessor {
       return;
     }
     const ratio: number = this.state.ratioTenths;
+    const skipNativeLibraries: boolean = this.state.skipNativeLibraries;
     const token: number = ++this.generation;
     const id: string = FileBridge.newId();
     this.state.beginGeneration();
@@ -120,7 +121,8 @@ export class ApkProcessor {
         outputApkPath: this.history.outputPath(id, outputName),
         workDirPath: this.context.cacheDir + '/jobs/' + id,
         certStoragePath: this.context.filesDir + '/apk_dock_padding_v1.der',
-        runtimeHelperDex: helper.buffer.slice(helper.byteOffset, helper.byteOffset + helper.byteLength), ratioTenths: ratio };
+        runtimeHelperDex: helper.buffer.slice(helper.byteOffset, helper.byteOffset + helper.byteLength), ratioTenths: ratio,
+        skipNativeLibraries: skipNativeLibraries };
       const report = await generatePatchedApk(options, (event: ProgressEvent) => {
         if (this.alive && token === this.generation) {
           this.state.progress(event);
@@ -162,14 +164,32 @@ export class ApkProcessor {
     this.state.errorMessage = '';
     AppDependencies.acquireKeepScreenOn();
     try {
-      if (await this.files.exportApk(item.report.outputApkPath, exportFileName)) {
-        this.history.markExported(item);
+      const exportResult = await this.files.exportApk(item.report.outputApkPath, exportFileName,
+        item.report.outputSha256);
+      if (exportResult !== undefined) {
+        if (exportResult.status === 'verified') {
+          this.history.markExportVerified(item, exportResult.elapsedMs);
+        } else {
+          this.history.markWrittenUnverified(item);
+          if (this.alive) {
+            this.state.errorMessage = '文件已写入，但系统不允许回读校验；可重新导出到可读取的位置。';
+          }
+        }
         if (this.alive && this.state.report?.outputApkPath === item.report.outputApkPath) {
-          this.state.phase = GenerationPhase.Exported;
-          this.state.stageMessage = '已导出';
+          this.state.phase = exportResult.status === 'verified' ? GenerationPhase.Exported : GenerationPhase.Ready;
+          this.state.stageMessage = exportResult.status === 'verified' ? '已导出并校验 · 回读 ' +
+            GenerationState.formatDuration(exportResult.elapsedMs) : '已写入，无法回读验证';
         }
       }
     } catch (error) {
+      try {
+        this.history.markExportFailed(item);
+      } catch {
+        if (this.alive) {
+          this.state.errorMessage = '导出记录保存失败，请检查空间并重试';
+        }
+        return;
+      }
       if (this.alive) {
         this.state.errorMessage = this.message(error as BusinessError);
       }

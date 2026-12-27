@@ -38,10 +38,12 @@ public:
     std::vector<std::string> dexNames() const;
 };
 bool oldSignature(const std::string& name);
+constexpr char kOriginalCertificateAsset[] = "assets/dockpadding/original_cert.rsa";
 bool isNativeLib(const ZipEntry& entry);
 bool tracked(const ZipEntry& entry);
+std::string trackedEntriesSha256(const TrackedEntries& entries);
 uint32_t requiredAlignment(const ZipEntry& entry, bool extractNativeLibs);
 void verifyTracked(ZipArchive& archive, const TrackedEntries& expected, bool extractNativeLibs = true, const ItemProgress& onItem = {});
 using DexReplacements = std::map<std::string, std::string>;
-void repackZip(ZipArchive& source, const DexReplacements& dexes, const std::string& output, const std::string& workDir, bool extractNativeLibs = true, const ItemProgress& onItem = {});
+void repackZip(ZipArchive& source, const DexReplacements& dexes, const std::string& output, const std::string& workDir, bool extractNativeLibs = true, bool skipNativeLibraries = false, const ItemProgress& onItem = {});
 }

@@ -1,6 +1,8 @@
 #include "pipeline.h"
 #include "apk_v2_verifier.h"
 #include "dex_transformer.h"
+#include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cerrno>
 #include <cstring>
@@ -21,6 +23,20 @@ int renameExclusive(const std::string& source, const std::string& target) {
 #else
     return ::renameat2(AT_FDCWD, source.c_str(), AT_FDCWD, target.c_str(), RENAME_NOREPLACE);
 #endif
+}
+const ZipEntry* sourceCertificate(ZipArchive& source) {
+    for (const auto& entry : source.entries()) {
+        if (entry.directory()) continue;
+        std::string upper = entry.name;
+        std::transform(upper.begin(), upper.end(), upper.begin(), [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+        if (upper.rfind("META-INF/", 0) != 0 || upper.find('/', 9) != std::string::npos) continue;
+        if (upper.size() >= 4 && (upper.compare(upper.size() - 4, 4, ".RSA") == 0 ||
+                                  upper.compare(upper.size() - 4, 4, ".DSA") == 0 ||
+                                  upper.compare(upper.size() - 4, 4, ".EC") == 0)) {
+            return &entry;
+        }
+    }
+    return nullptr;
 }
 }
 GenerateReport generatePatchedApk(const GenerateOptions& options, const std::function<void(const ProgressEvent&)>& callback) {
@@ -75,17 +91,31 @@ GenerateReport generatePatchedApk(const GenerateOptions& options, const std::fun
         progress(1, 19, "解析 AndroidManifest 包身份", true);
         const auto* manifest = source.find("AndroidManifest.xml");
         PackageIdentity identity = readManifest(source.read(*manifest, 16 * kChunk));
-        report.packageName = identity.packageName; report.versionCode = std::to_string(identity.versionCode); report.versionName = identity.versionName; report.trackedEntryCount = resources.size();
+        report.packageName = identity.packageName; report.versionCode = std::to_string(identity.versionCode); report.versionName = identity.versionName; report.trackedEntryCount = resources.size(); report.skipNativeLibraries = options.skipNativeLibraries;
+        for (const auto& entry : source.entries()) if (isNativeLib(entry)) ++report.nativeLibrariesPreserved;
+        const auto manifestDigest = resources.find("AndroidManifest.xml");
+        require(manifestDigest != resources.end(), "VERIFY", "input manifest missing from protected entry set");
+        report.manifestSha256 = manifestDigest->second.sha256;
+        report.manifestBytes = manifestDigest->second.size;
+        report.protectedContentSha256 = trackedEntriesSha256(resources);
+        report.protectedEntryCount = static_cast<uint32_t>(resources.size());
 
-        progress(2, 20, "跨 DEX 分析与 Activity 插桩", true);
-        DexResult dex = transformDexes(source, options.runtimeHelperDex, options.ratioTenths, work.string(), [&](size_t done, size_t total) {
+        progress(2, 20, "跨 DEX 分析与运行时注入", true);
+        DexResult dex = transformDexes(source, options.runtimeHelperDex, options.ratioTenths, identity.applicationClass, work.string(), [&](size_t done, size_t total) {
             rangeProgress(2, 21, 43, done, total, "分析与插桩 DEX");
         });
-        report.patchedActivities = dex.patchedActivities; report.helperDexMode = dex.helperDexMode;
+        report.patchedActivities = dex.patchedActivities; report.patchedApplication = dex.patchedApplication; report.helperDexMode = dex.helperDexMode;
+        if (const ZipEntry* certificate = sourceCertificate(source)) {
+            require(certificate->size <= kChunk, "VERIFY", "source signing certificate is too large");
+            Bytes certificateBytes = source.read(*certificate, kChunk);
+            std::string certificatePath = (work / "original_cert.rsa").string();
+            { WriteFile output(certificatePath); output.write(certificateBytes); output.sync(); }
+            dex.replacements[kOriginalCertificateAsset] = certificatePath;
+        }
 
         progress(3, 45, "流式重打包与资源/原生库对齐", true);
         std::string unsignedPath = (work / "aligned.apk").string(), signedPath = (work / "signed.apk").string();
-        repackZip(source, dex.replacements, unsignedPath, work.string(), identity.extractNativeLibs, [&](size_t done, size_t total) {
+        repackZip(source, dex.replacements, unsignedPath, work.string(), identity.extractNativeLibs, options.skipNativeLibraries, [&](size_t done, size_t total) {
             rangeProgress(3, 46, 63, done, total, "流式写入与对齐条目");
         });
 
@@ -111,6 +141,7 @@ GenerateReport generatePatchedApk(const GenerateOptions& options, const std::fun
         verifyFinalApk(output.string(), identity, resources, signer->certificate(), [&](size_t done, size_t total) {
             rangeProgress(5, 86, 97, done, total, "回读校验签名与受保护资源");
         });
+        report.manifestVerified = true;
         progress(5, 98, "核对输入输出文件指纹", true);
         require(fileSha256(input.string()) == report.inputSha256, "VERIFY", "original input changed during generation");
         report.outputSha256 = fileSha256(output.string());
@@ -128,6 +159,6 @@ std::string jsonString(const std::string& s) {
     return out + "\"";
 }
 std::string reportJson(const GenerateReport& r) {
-    return "{\"outputApkPath\":" + jsonString(r.outputApkPath) + ",\"packageName\":" + jsonString(r.packageName) + ",\"versionCode\":" + jsonString(r.versionCode) + ",\"versionName\":" + jsonString(r.versionName) + ",\"patchedActivities\":" + std::to_string(r.patchedActivities) + ",\"helperDexMode\":" + jsonString(r.helperDexMode) + ",\"trackedEntryCount\":" + std::to_string(r.trackedEntryCount) + ",\"v2Verified\":" + (r.v2Verified ? "true" : "false") + ",\"certificateSha256\":" + jsonString(r.certificateSha256) + ",\"inputSha256\":" + jsonString(r.inputSha256) + ",\"outputSha256\":" + jsonString(r.outputSha256) + ",\"elapsedMs\":" + std::to_string(r.elapsedMs) + "}";
+    return "{\"outputApkPath\":" + jsonString(r.outputApkPath) + ",\"packageName\":" + jsonString(r.packageName) + ",\"versionCode\":" + jsonString(r.versionCode) + ",\"versionName\":" + jsonString(r.versionName) + ",\"patchedActivities\":" + std::to_string(r.patchedActivities) + ",\"patchedApplication\":" + std::to_string(r.patchedApplication) + ",\"helperDexMode\":" + jsonString(r.helperDexMode) + ",\"trackedEntryCount\":" + std::to_string(r.trackedEntryCount) + ",\"v2Verified\":" + (r.v2Verified ? "true" : "false") + ",\"skipNativeLibraries\":" + (r.skipNativeLibraries ? "true" : "false") + ",\"nativeLibrariesPreserved\":" + std::to_string(r.nativeLibrariesPreserved) + ",\"certificateSha256\":" + jsonString(r.certificateSha256) + ",\"inputSha256\":" + jsonString(r.inputSha256) + ",\"outputSha256\":" + jsonString(r.outputSha256) + ",\"manifestSha256\":" + jsonString(r.manifestSha256) + ",\"manifestBytes\":" + std::to_string(r.manifestBytes) + ",\"manifestVerified\":" + (r.manifestVerified ? "true" : "false") + ",\"protectedContentSha256\":" + jsonString(r.protectedContentSha256) + ",\"protectedEntryCount\":" + std::to_string(r.protectedEntryCount) + ",\"elapsedMs\":" + std::to_string(r.elapsedMs) + "}";
 }
 }

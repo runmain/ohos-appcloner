@@ -9,6 +9,7 @@ export class GenerationState {
   @Trace ratioText: string = '10';
   @Trace ratioTenths: number = 100;
   @Trace ratioError: string = '';
+  @Trace skipNativeLibraries: boolean = false;
   @Trace step: number = 0;
   @Trace percent: number = 0;
   @Trace stageMessage: string = '';
@@ -74,6 +75,12 @@ export class GenerationState {
     const result = RatioParser.parse(text);
     this.ratioError = result.error;
     this.ratioTenths = result.ratioTenths;
+  }
+
+  setSkipNativeLibraries(enabled: boolean): void {
+    if (!this.busy) {
+      this.skipNativeLibraries = enabled;
+    }
   }
 
   beginImport(): void {
@@ -145,8 +152,8 @@ export class GenerationState {
   }
 
   ready(report: GenerateReport, now: number = Date.now()): void {
-    if (!report.v2Verified || !/^[0-9a-f]{64}$/.test(report.certificateSha256) || report.patchedActivities < 1) {
-      throw new Error('产物未通过签名与 Activity 验证');
+    if (!report.v2Verified || !/^[0-9a-f]{64}$/.test(report.certificateSha256) || report.patchedActivities + report.patchedApplication < 1) {
+      throw new Error('产物未通过签名与运行时注入验证');
     }
     const ts: number = Math.max(now, this.nowMs);
     if (this.step >= 1 && this.step <= 5) {

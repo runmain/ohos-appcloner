@@ -1,4 +1,5 @@
 import { HistoryItem, HistoryStore } from '../models/HistoryStore';
+import { GenerationState } from '../models/GenerationState';
 import { RatioParser } from '../models/RatioParser';
 import { FileOps } from '../../../../shared/contracts/FileOps';
 import { AppColors, AppRadii, AppSpacing, AppTypography } from '../../../theme/AppTheme';
@@ -109,6 +110,19 @@ export struct HistorySection {
             .width('100%')
             .alignItems(VerticalAlign.Center)
 
+            if (item.report.skipNativeLibraries === true && item.report.nativeLibrariesPreserved !== undefined) {
+              Text('跳过本地库改造 · 保留 ' + item.report.nativeLibrariesPreserved.toString() + ' 个 SO')
+                .fontSize(AppTypography.caption)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(AppColors.warning)
+                .width('100%')
+            } else if (item.report.skipNativeLibraries === true) {
+              Text('旧记录 · SO 保留状态未验证')
+                .fontSize(AppTypography.caption)
+                .fontColor(AppColors.textSecondary)
+                .width('100%')
+            }
+
             // Details: Size, export status, and creation time
             Row({ space: AppSpacing.sm }) {
               if (this.getItemSize(item).length > 0) {
@@ -121,9 +135,10 @@ export struct HistorySection {
                   .fontColor(AppColors.textMuted)
               }
 
-              Text(item.exported ? '已保存至公共目录' : '暂存待导出')
+              Text(this.exportStatusText(item))
+                .layoutWeight(1)
                 .fontSize(AppTypography.caption)
-                .fontColor(item.exported ? AppColors.accent : AppColors.warning)
+                .fontColor(item.exportStatus === 'verified' ? AppColors.accent : AppColors.warning)
 
               if (this.formatTime(item.createdAt).length > 0) {
                 Text('·')
@@ -137,9 +152,17 @@ export struct HistorySection {
             }
             .width('100%')
 
+            if (item.exportStatus === 'verified' && item.readbackMs >= 0) {
+              Text('生成 ' + GenerationState.formatDuration(item.report.elapsedMs) +
+                ' · 导出回读 ' + GenerationState.formatDuration(item.readbackMs))
+                .fontSize(AppTypography.caption)
+                .fontColor(AppColors.textSecondary)
+                .width('100%')
+            }
+
             // Action Buttons: Re-export and Delete
             Row({ space: AppSpacing.md }) {
-              Button('导出 APK')
+              Button(item.exportStatus === 'written_unverified' ? '另选位置重试' : '导出 APK')
                 .id('export-' + item.id)
                 .height(34)
                 .fontSize(AppTypography.caption)
@@ -180,5 +203,18 @@ export struct HistorySection {
     .borderRadius(AppRadii.lg)
     .backgroundColor(AppColors.bgCard)
     .shadow({ radius: 8, color: '#0A153F42', offsetY: 2 })
+  }
+
+  private exportStatusText(item: HistoryItem): string {
+    let status = '暂存待导出';
+    if (item.exportStatus === 'verified') {
+      status = '导出文件回读校验通过';
+    } else if (item.exportStatus === 'written_unverified') {
+      status = '已写入，无法回读验证';
+    } else if (item.exportStatus === 'failed') {
+      status = '上次导出失败';
+    }
+    return item.integrityStatus === 'legacy_unverified'
+      ? status + ' · 历史包完整性未核验' : status;
   }
 }

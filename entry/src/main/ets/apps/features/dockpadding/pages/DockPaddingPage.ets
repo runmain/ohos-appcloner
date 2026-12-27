@@ -64,12 +64,43 @@ export struct DockPaddingPage {
               }
             })
 
+            Column({ space: AppSpacing.xs }) {
+              Row({ space: AppSpacing.md }) {
+                Column({ space: 4 }) {
+                  Text('跳过本地库改造（SO）')
+                    .fontSize(AppTypography.body)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor(AppColors.textPrimary)
+                  Text('开启后不改造 SO 文件；所有本地库仍保留在输出 APK 中。')
+                    .fontSize(AppTypography.caption)
+                    .lineHeight(18)
+                    .fontColor(AppColors.textSecondary)
+                }
+                .alignItems(HorizontalAlign.Start)
+                .layoutWeight(1)
+
+                Toggle({ type: ToggleType.Switch, isOn: this.state.skipNativeLibraries })
+                  .id('skip-native-libraries-toggle')
+                  .enabled(!this.state.busy)
+                  .onChange((enabled: boolean) => {
+                    this.state.setSkipNativeLibraries(enabled);
+                  })
+              }
+              .width('100%')
+              .alignItems(VerticalAlign.Center)
+            }
+            .width('100%')
+            .padding(AppSpacing.md)
+            .borderRadius(AppRadii.md)
+            .backgroundColor(AppColors.bgCard)
+            .border({ width: 1, color: AppColors.borderSubtle })
+
             // Verification Report Banner (shown upon successful generation)
             if (this.state.report !== undefined) {
               Column({ space: AppSpacing.sm }) {
                 Row({ space: AppSpacing.xs }) {
                   Circle({ width: 8, height: 8 }).fill(AppColors.accent)
-                  Text('生成已完成并通过签名与 Activity 验证')
+                  Text('生成已完成并通过签名与运行时注入验证')
                     .id('verified-result')
                     .fontSize(AppTypography.body)
                     .fontWeight(FontWeight.Bold)
@@ -82,12 +113,20 @@ export struct DockPaddingPage {
                   .fontColor(AppColors.textSecondary)
                   .width('100%')
 
-                Text('已插桩 Activity: ' + this.state.report.patchedActivities.toString() +
+                Text('已插桩入口: ' + (this.state.report.patchedApplication > 0 ? 'Application.onCreate' : 'Activity.onResume') +
                   ' · DEX 模式: ' + this.state.report.helperDexMode +
                   ' · 耗时: ' + (this.state.report.elapsedMs / 1000).toFixed(2) + ' s')
                   .fontSize(AppTypography.caption)
                   .fontColor(AppColors.textSecondary)
                   .width('100%')
+
+                if (this.state.report.skipNativeLibraries && this.state.report.nativeLibrariesPreserved !== undefined) {
+                  Text('跳过本地库改造 · 保留 ' + this.state.report.nativeLibrariesPreserved.toString() + ' 个 SO')
+                    .fontSize(AppTypography.caption)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor(AppColors.warning)
+                    .width('100%')
+                }
 
                 Button('前往“导出 APK”查看并保存至系统目录')
                   .fontSize(AppTypography.caption)

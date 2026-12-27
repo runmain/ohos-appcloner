@@ -1,6 +1,6 @@
 import { FileOps } from '../../../../shared/contracts/FileOps';
 import { GenerateReport } from 'libapk_dock_engine.so';
-import { HistoryMetadata } from '../../../../shared/contracts/DockPaddingContracts';
+import { ExportStatus, HistoryMetadata, IntegrityStatus } from '../../../../shared/contracts/DockPaddingContracts';
 
 @ObservedV2
 export class HistoryItem {
@@ -9,7 +9,10 @@ export class HistoryItem {
   @Trace sourceName: string;
   @Trace ratioTenths: number;
   @Trace createdAt: number;
-  @Trace exported: boolean;
+  @Trace exportStatus: ExportStatus;
+  @Trace readbackMs: number;
+  @Trace hasVerifiedExport: boolean;
+  @Trace integrityStatus: IntegrityStatus;
   @Trace report: GenerateReport;
 
   constructor(metadata: HistoryMetadata) {
@@ -18,13 +21,20 @@ export class HistoryItem {
     this.sourceName = metadata.sourceName;
     this.ratioTenths = metadata.ratioTenths;
     this.createdAt = metadata.createdAt;
-    this.exported = metadata.exported;
+    this.exportStatus = metadata.exportStatus !== undefined ? metadata.exportStatus :
+      (metadata.exported === true ? 'written_unverified' : 'not_exported');
+    this.integrityStatus = metadata.integrityStatus !== undefined ? metadata.integrityStatus : 'legacy_unverified';
+    this.readbackMs = metadata.schemaVersion === 2 && metadata.readbackMs !== undefined &&
+      Number.isSafeInteger(metadata.readbackMs) && metadata.readbackMs >= 0 ? metadata.readbackMs : -1;
+    this.hasVerifiedExport = metadata.schemaVersion === 2 &&
+      (metadata.hasVerifiedExport === true || this.exportStatus === 'verified');
     this.report = metadata.report;
   }
 
   metadata(): HistoryMetadata {
-    return { schemaVersion: 1, id: this.id, fileName: this.fileName, sourceName: this.sourceName,
-      ratioTenths: this.ratioTenths, createdAt: this.createdAt, exported: this.exported, report: this.report };
+    return { schemaVersion: 2, id: this.id, fileName: this.fileName, sourceName: this.sourceName,
+      ratioTenths: this.ratioTenths, createdAt: this.createdAt, exportStatus: this.exportStatus,
+      integrityStatus: this.integrityStatus, hasVerifiedExport: this.hasVerifiedExport, readbackMs: this.readbackMs, report: this.report };
   }
 }
 
@@ -92,11 +102,27 @@ export class HistoryStore {
   }
 
   private valid(metadata: HistoryMetadata): boolean {
-    return metadata.schemaVersion === 1 && /^\d+-\d+$/.test(metadata.id) &&
+    const report = metadata.report;
+    const legacyIntegrity = metadata.schemaVersion === 1 || metadata.integrityStatus === 'legacy_unverified';
+    // Legacy skip=true artifacts omitted libraries. Leave their files intact but out of export history.
+    const validReport = report !== undefined && report.v2Verified === true &&
+      (report.skipNativeLibraries !== true || (report.nativeLibrariesPreserved !== undefined &&
+        Number.isSafeInteger(report.nativeLibrariesPreserved) && report.nativeLibrariesPreserved >= 0)) &&
+      /^[0-9a-f]{64}$/.test(report.outputSha256) && /^[0-9a-f]{64}$/.test(report.certificateSha256) &&
+      (legacyIntegrity || (metadata.integrityStatus === 'verified' && report.manifestVerified === true &&
+      Number.isSafeInteger(report.manifestBytes) && report.manifestBytes > 0 &&
+      /^[0-9a-f]{64}$/.test(report.manifestSha256) &&
+      /^[0-9a-f]{64}$/.test(report.protectedContentSha256) &&
+      Number.isInteger(report.protectedEntryCount) && report.protectedEntryCount > 0));
+    const validStatus: boolean = metadata.schemaVersion === 1
+      ? typeof metadata.exported === 'boolean'
+      : metadata.schemaVersion === 2 && (metadata.exportStatus === 'not_exported' ||
+        metadata.exportStatus === 'verified' || metadata.exportStatus === 'written_unverified' ||
+        metadata.exportStatus === 'failed');
+    return validStatus && validReport && /^\d+-\d+$/.test(metadata.id) &&
       Number.isInteger(metadata.ratioTenths) && metadata.ratioTenths >= 0 && metadata.ratioTenths <= 999 &&
-      metadata.report.v2Verified && /^[0-9a-f]{64}$/.test(metadata.report.certificateSha256) &&
-      metadata.report.outputApkPath === this.outputPath(metadata.id, metadata.fileName) &&
-      FileOps.exists(metadata.report.outputApkPath);
+      report.outputApkPath === this.outputPath(metadata.id, metadata.fileName) &&
+      FileOps.exists(report.outputApkPath);
   }
 
   load(): void {
@@ -115,7 +141,15 @@ export class HistoryStore {
       try {
         const metadata = JSON.parse(FileOps.readText(metadataPath)) as HistoryMetadata;
         if (metadata.id === id && this.valid(metadata)) {
-          loaded.push(new HistoryItem(metadata));
+          const migrated: HistoryMetadata = metadata.schemaVersion === 1
+            ? { schemaVersion: 2, id: metadata.id, fileName: metadata.fileName,
+              sourceName: metadata.sourceName, ratioTenths: metadata.ratioTenths,
+              createdAt: metadata.createdAt, report: metadata.report,
+              exportStatus: metadata.exported === true ? 'written_unverified' : 'not_exported',
+              integrityStatus: 'legacy_unverified' }
+            : metadata;
+          const item = new HistoryItem(migrated);
+          loaded.push(item);
         }
       } catch (error) {
         // Incomplete metadata stays non-exportable; previously valid entries remain.
@@ -130,11 +164,11 @@ export class HistoryStore {
   }
 
   add(id: string, sourceName: string, ratioTenths: number, report: GenerateReport): HistoryItem {
-    const metadata: HistoryMetadata = { schemaVersion: 1, id: id, sourceName: sourceName,
+    const metadata: HistoryMetadata = { schemaVersion: 2, id: id, sourceName: sourceName,
       fileName: HistoryStore.outputName(sourceName, ratioTenths), ratioTenths: ratioTenths,
-      createdAt: Date.now(), exported: false, report: report };
+      createdAt: Date.now(), exportStatus: 'not_exported', integrityStatus: 'verified', report: report };
     if (!this.valid(metadata)) {
-      throw new Error('已验证产物与历史路径不一致');
+      throw new Error('Manifest、受保护内容或暂存路径校验失败');
     }
     const item = new HistoryItem(metadata);
     this.persist(item);
@@ -142,9 +176,29 @@ export class HistoryStore {
     return item;
   }
 
-  markExported(item: HistoryItem): void {
-    item.exported = true;
-    this.persist(item);
+  private recordExport(item: HistoryItem, status: ExportStatus, readbackMs: number = -1): void {
+    const next = item.metadata();
+    next.exportStatus = status;
+    next.readbackMs = readbackMs;
+    next.hasVerifiedExport = item.hasVerifiedExport || status === 'verified';
+    FileOps.writeJsonAtomic(this.root + '/' + item.id + '/history.json', JSON.stringify(next));
+    item.hasVerifiedExport = next.hasVerifiedExport;
+    item.readbackMs = readbackMs;
+    item.exportStatus = status;
+  }
+
+  markExportVerified(item: HistoryItem, readbackMs: number = -1): void {
+    this.recordExport(item, 'verified', readbackMs);
+  }
+
+  markWrittenUnverified(item: HistoryItem): void {
+    this.recordExport(item, 'written_unverified');
+  }
+
+  markExportFailed(item: HistoryItem): void {
+    if (item.exportStatus !== 'verified') {
+      this.recordExport(item, 'failed');
+    }
   }
 
   deleteConfirmed(item: HistoryItem): void {

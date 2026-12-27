@@ -148,7 +148,27 @@ Bytes ZipArchive::read(const ZipEntry& e, size_t max) { require(e.size <= max, "
 bool isNativeLib(const ZipEntry& e) {
     return !e.directory() && e.name.rfind("lib/", 0) == 0 && e.name.size() >= 3 && e.name.substr(e.name.size() - 3) == ".so";
 }
-bool tracked(const ZipEntry& e) { return !e.directory() && (e.name == "resources.arsc" || e.name.rfind("res/", 0) == 0 || e.name.rfind("lib/", 0) == 0); }
+bool tracked(const ZipEntry& e) {
+    if (e.directory() || oldSignature(e.name) || e.name == kOriginalCertificateAsset) return false;
+    static const std::regex dexPattern("^classes([2-9]|[1-9][0-9]+)?\\.dex$");
+    return !std::regex_match(e.name, dexPattern);
+}
+std::string trackedEntriesSha256(const TrackedEntries& entries) {
+    Sha256 digest;
+    static constexpr char domain[] = "APK-DOCK-PROTECTED-ENTRIES-V1";
+    digest.update(reinterpret_cast<const uint8_t*>(domain), sizeof(domain) - 1);
+    for (const auto& item : entries) {
+        Bytes record;
+        require(item.first.size() <= UINT32_MAX, "VERIFY", "protected entry name too long");
+        put32(record, static_cast<uint32_t>(item.first.size()));
+        record.insert(record.end(), item.first.begin(), item.first.end());
+        put64(record, item.second.size);
+        require(item.second.sha256.size() == 64, "VERIFY", "invalid protected entry digest: " + item.first);
+        record.insert(record.end(), item.second.sha256.begin(), item.second.sha256.end());
+        digest.update(record.data(), record.size());
+    }
+    return hex(digest.finish());
+}
 uint32_t requiredAlignment(const ZipEntry& e, bool extractNativeLibs) {
     if (e.directory()) return 1;
     if (e.name == "resources.arsc") return 4;
@@ -207,7 +227,10 @@ TrackedEntries ZipArchive::trackedDigests(const ItemProgress& onItem) {
     return hashes;
 }
 void verifyTracked(ZipArchive& archive, const TrackedEntries& expected, bool extractNativeLibs, const ItemProgress& onItem) {
-    TrackedEntries got = archive.trackedDigests(onItem); require(got.size() == expected.size(), "VERIFY", "protected entry set changed");
+    TrackedEntries got = archive.trackedDigests(onItem);
+    for (const auto& item : got) {
+        require(expected.count(item.first) != 0, "VERIFY", "unexpected protected entry: " + item.first);
+    }
     for (const auto& pair : expected) { auto i = got.find(pair.first); require(i != got.end() && i->second.size == pair.second.size && i->second.sha256 == pair.second.sha256, "VERIFY", "protected resource changed: " + pair.first); }
     for (const auto& e : archive.entries()) {
         if (e.name == "resources.arsc") require(e.method == 0, "VERIFY", "resources.arsc must be STORED");
@@ -220,7 +243,11 @@ void verifyTracked(ZipArchive& archive, const TrackedEntries& expected, bool ext
             bool hasAlignmentExtra = false;
             for (size_t position = 0; position < extra.size();) {
                 require(extra.size() - position >= 4 && u16(extra, position + 2) <= extra.size() - position - 4, "VERIFY", "malformed local alignment extra: " + e.name);
-                if (u16(extra, position) == 0xd935) hasAlignmentExtra = true;
+                if (u16(extra, position) == 0xd935) {
+                    require(!hasAlignmentExtra && u16(extra, position + 2) >= 2 &&
+                            u16(extra, position + 4) == alignment, "VERIFY", "invalid alignment field: " + e.name);
+                    hasAlignmentExtra = true;
+                }
                 position += 4 + u16(extra, position + 2);
             }
             require(hasAlignmentExtra, "VERIFY", "0xd935 alignment extra missing: " + e.name);
@@ -244,7 +271,7 @@ std::string deflateFile(const std::string& input, const std::string& path, uint3
     return path;
 }
 }
-void repackZip(ZipArchive& source, const DexReplacements& dexes, const std::string& output, const std::string& work, bool extractNativeLibs, const ItemProgress& onItem) {
+void repackZip(ZipArchive& source, const DexReplacements& dexes, const std::string& output, const std::string& work, bool extractNativeLibs, bool skipNativeLibraries, const ItemProgress& onItem) {
     WriteFile target(output);
     std::vector<OutputEntry> entries;
     entries.reserve(source.entries().size() + dexes.size());
@@ -266,7 +293,8 @@ void repackZip(ZipArchive& source, const DexReplacements& dexes, const std::stri
         Bytes extra;
         if (align > 1) {
             uint32_t pad = (align - ((target.position() + 30 + e.name.size()) % align)) % align;
-            if (pad < 6) pad += align;
+            // Include the field header and alignment word even for an aligned payload.
+            while (pad < 6) pad += align;
             put16(extra, 0xd935); put16(extra, pad - 4); put16(extra, static_cast<uint16_t>(align)); extra.resize(pad, 0);
         }
         e.flags &= 0x0800;
@@ -289,7 +317,8 @@ void repackZip(ZipArchive& source, const DexReplacements& dexes, const std::stri
             if (onItem && ((processed & 127) == 0)) onItem(processed, totalItems);
             continue;
         }
-        auto d = dexes.find(entry.name);
+        // Native pass-through bypasses replacements, never ZIP alignment or verification.
+        auto d = (skipNativeLibraries && isNativeLib(entry)) ? dexes.end() : dexes.find(entry.name);
         writeEntry(entry, d == dexes.end() ? std::string{} : d->second, true);
         written.insert(entry.name);
         if (onItem && ((processed & 127) == 0)) onItem(processed, totalItems);

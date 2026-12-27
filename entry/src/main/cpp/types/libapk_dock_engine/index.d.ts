@@ -14,6 +14,7 @@ export interface GenerateOptions {
   certStoragePath: string;
   runtimeHelperDex: ArrayBuffer;
   ratioTenths: number;
+  skipNativeLibraries?: boolean;
 }
 
 export interface GenerateReport {
@@ -22,12 +23,20 @@ export interface GenerateReport {
   versionCode: string;
   versionName?: string;
   patchedActivities: number;
+  patchedApplication: number;
   helperDexMode: 'merged_primary' | 'appended_dex';
   trackedEntryCount: number;
   v2Verified: boolean;
+  skipNativeLibraries: boolean;
+  nativeLibrariesPreserved?: number;
   certificateSha256: string;
   inputSha256: string;
   outputSha256: string;
+  manifestSha256: string;
+  manifestBytes: number;
+  manifestVerified: boolean;
+  protectedContentSha256: string;
+  protectedEntryCount: number;
   elapsedMs: number;
 }
 

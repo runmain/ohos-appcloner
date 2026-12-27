@@ -55,7 +55,7 @@ export struct ExportPage {
 
             Row({ space: AppSpacing.xs }) {
               Circle({ width: 6, height: 6 }).fill(AppColors.accent)
-              Text('可安装')
+              Text('本地处理')
                 .fontSize(AppTypography.caption)
                 .fontWeight(FontWeight.Bold)
                 .fontColor(AppColors.primaryDark)
@@ -75,7 +75,7 @@ export struct ExportPage {
                 .fontSize(AppTypography.caption)
                 .fontWeight(FontWeight.Bold)
                 .fontColor(AppColors.primaryDark)
-              Text('所有加工后的 APK 均通过本设备独立的 HUKS 硬件密钥完成 V2 签名、16 KiB / 4 B 规范对齐与完整性校验（兼容 Android 9+ 车机与手机）。点击“导出 APK”存入系统 Downloads 目录后即可安装。')
+              Text('生成时使用本机密钥重新签名，保留原包的权限声明。重新安装后可能需要重新授权。导出后请查看对应文件的回读校验结果。')
                 .fontSize(AppTypography.caption)
                 .fontColor(AppColors.textSecondary)
                 .lineHeight(18)

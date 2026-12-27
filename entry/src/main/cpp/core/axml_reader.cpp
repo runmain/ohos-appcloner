@@ -1,4 +1,5 @@
 #include "axml_reader.h"
+#include <algorithm>
 #include <set>
 
 namespace dock {
@@ -54,7 +55,7 @@ std::vector<std::string> pool(const Bytes& b, size_t start, size_t end, uint16_t
 PackageIdentity readManifest(const Bytes& b) {
     require(b.size() >= 8 && u16(b, 0) == 3 && u16(b, 2) == 8 && u32(b, 4) == b.size(), "AXML", "manifest is not a complete binary AXML document");
     std::vector<std::string> strings; std::vector<uint32_t> resources; PackageIdentity identity;
-    bool manifest = false, version = false; uint32_t minor = 0, major = 0;
+    bool manifest = false, version = false; uint32_t minor = 0, major = 0; std::string applicationName;
     auto str = [&](uint32_t i) -> const std::string& { require(i < strings.size(), "AXML", "invalid string index"); return strings[i]; };
     for (size_t p = 8; p < b.size();) {
         require(b.size() - p >= 8, "AXML", "truncated XML chunk"); uint16_t type = u16(b, p), hs = u16(b, p + 2); uint32_t size = u32(b, p + 4);
@@ -84,6 +85,9 @@ PackageIdentity readManifest(const Bytes& b) {
                 if (tag == "manifest" && id == 0x0101021c) {
                     identity.versionName = value();
                 }
+                if (tag == "application" && id == 0x01010003 && valueType == 3) {
+                    applicationName = str(data);
+                }
                 if (tag == "application" && id == 0x010104ea) {
                     // Literal bool/int: honor its value; resource reference (@bool/...): conservatively
                     // assume false so .so libraries are stored uncompressed and 16 KiB aligned.
@@ -95,6 +99,13 @@ PackageIdentity readManifest(const Bytes& b) {
     }
     require(manifest && !identity.packageName.empty() && version, "AXML", "package/versionCode missing");
     identity.versionCode = (uint64_t(major) << 32) | minor;
+    if (!applicationName.empty()) {
+        std::string name = applicationName;
+        if (name[0] == '.') name = identity.packageName + name;
+        else if (name.find('.') == std::string::npos) name = identity.packageName + "." + name;
+        std::replace(name.begin(), name.end(), '.', '/');
+        identity.applicationClass = "L" + name + ";";
+    }
     return identity;
 }
 }

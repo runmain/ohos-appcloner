@@ -197,38 +197,99 @@ public:
     }
 };
 bool onResume(ir::MethodDecl* method) { return std::strcmp(method->name->c_str(), "onResume") == 0 && method->prototype->Signature() == "()V"; }
-uint32_t thisRegister(lir::Bytecode* bytecode) {
-    if (auto regs = dynamic_cast<lir::VRegList*>(bytecode->operands[0])) { require(regs->registers.size() == 1, "DEX", "onResume invoke-super arguments invalid"); return regs->registers[0]; }
-    auto range = dynamic_cast<lir::VRegRange*>(bytecode->operands[0]); require(range && range->count == 1, "DEX", "onResume invoke-super/range arguments invalid"); return range->base_reg;
+bool onCreate(ir::MethodDecl* method) { return std::strcmp(method->name->c_str(), "onCreate") == 0 && method->prototype->Signature() == "()V"; }
+bool attachBaseContext(ir::MethodDecl* method) { return std::strcmp(method->name->c_str(), "attachBaseContext") == 0 && method->prototype->Signature() == "(Landroid/content/Context;)V"; }
+bool instrumentable(ir::EncodedMethod* method) {
+    return !(method->access_flags & (0x400 | 0x100 | 0x10 | 0x8)) && method->code != nullptr &&
+           method->code->ins_count >= 1 && method->code->registers >= method->code->ins_count;
 }
-void instrument(ir::EncodedMethod* method, std::shared_ptr<ir::DexFile> ir, int ratio) {
-    require(!(method->access_flags & (0x400 | 0x100 | 0x10 | 0x8)) && method->code != nullptr && method->code->ins_count == 1, "DEX", "unsafe final/native/abstract/static onResume in " + std::string(method->decl->parent->descriptor->c_str()));
-    lir::CodeIr code(method, ir); lir::Bytecode* call = nullptr; uint32_t originalThis = method->code->registers - 1;
+uint32_t thisRegister(lir::Bytecode* bytecode) {
+    if (auto regs = dynamic_cast<lir::VRegList*>(bytecode->operands[0])) { require(!regs->registers.empty(), "DEX", "invoke-super arguments invalid"); return regs->registers[0]; }
+    auto range = dynamic_cast<lir::VRegRange*>(bytecode->operands[0]); require(range && range->count >= 1, "DEX", "invoke-super/range arguments invalid"); return range->base_reg;
+}
+lir::Bytecode* findSuperCall(lir::CodeIr& code, ir::EncodedMethod* method, bool (*predicate)(ir::MethodDecl*)) {
+    lir::Bytecode* call = nullptr; uint32_t originalThis = method->code->registers - method->code->ins_count;
     for (auto instruction : code.instructions) {
         auto bytecode = dynamic_cast<lir::Bytecode*>(instruction);
         if (bytecode && (bytecode->opcode == dex::OP_INVOKE_SUPER || bytecode->opcode == dex::OP_INVOKE_SUPER_RANGE)) {
-            auto target = dynamic_cast<lir::Method*>(bytecode->operands[1]); if (target && onResume(target->ir_method) && thisRegister(bytecode) == originalThis) { call = bytecode; break; }
+            auto target = dynamic_cast<lir::Method*>(bytecode->operands[1]);
+            if (target && predicate(target->ir_method) && thisRegister(bytecode) == originalThis) { call = bytecode; break; }
         }
     }
-    require(call != nullptr, "DEX", "no safe invoke-super onResume for " + std::string(method->decl->parent->descriptor->c_str()));
-    slicer::AllocateScratchRegs allocate(2, false); require(allocate.Apply(&code), "DEX", "scratch allocation failed"); auto i = allocate.ScratchRegs().begin(); uint32_t activity = *i++, ratioReg = *i;
-    require(ratioReg == activity + 1 && ratioReg <= 255, "DEX", "onResume exceeds safe const/16 scratch register range"); uint32_t actualThis = thisRegister(call);
-    ir::Builder builder(ir); auto prototype = builder.GetProto(builder.GetType("V"), builder.GetTypeList({builder.GetType("Landroid/app/Activity;"), builder.GetType("I")})); auto attach = builder.GetMethodDecl(builder.GetAsciiString("attach"), prototype, builder.GetType(kRuntimeClass));
-    auto move = code.Alloc<lir::Bytecode>(); move->opcode = dex::OP_MOVE_OBJECT_FROM16; move->operands = {code.Alloc<lir::VReg>(activity), code.Alloc<lir::VReg>(actualThis)};
+    return call;
+}
+bool hasSuperCall(ir::EncodedMethod* method, const std::shared_ptr<ir::DexFile>& ir, bool (*predicate)(ir::MethodDecl*)) {
+    if (!instrumentable(method)) return false;
+    lir::CodeIr code(method, ir);
+    return findSuperCall(code, method, predicate) != nullptr;
+}
+void injectCall(ir::EncodedMethod* method, std::shared_ptr<ir::DexFile> ir, lir::CodeIr& code, lir::Bytecode* call,
+                const char* parameterType, const char* methodName, int ratio) {
+    slicer::AllocateScratchRegs allocate(2, false); require(allocate.Apply(&code), "DEX", "scratch allocation failed");
+    auto i = allocate.ScratchRegs().begin(); uint32_t argument = *i++, ratioReg = *i;
+    require(ratioReg == argument + 1 && ratioReg <= 255, "DEX", "injected call exceeds safe const/16 scratch register range");
+    uint32_t actualThis = thisRegister(call);
+    ir::Builder builder(ir); auto prototype = builder.GetProto(builder.GetType("V"), builder.GetTypeList({builder.GetType(parameterType), builder.GetType("I")}));
+    auto target = builder.GetMethodDecl(builder.GetAsciiString(methodName), prototype, builder.GetType(kRuntimeClass));
+    auto move = code.Alloc<lir::Bytecode>(); move->opcode = dex::OP_MOVE_OBJECT_FROM16; move->operands = {code.Alloc<lir::VReg>(argument), code.Alloc<lir::VReg>(actualThis)};
     auto constant = code.Alloc<lir::Bytecode>(); constant->opcode = dex::OP_CONST_16; constant->operands = {code.Alloc<lir::VReg>(ratioReg), code.Alloc<lir::Const32>(ratio)};
-    auto invoke = code.Alloc<lir::Bytecode>(); invoke->opcode = dex::OP_INVOKE_STATIC_RANGE; invoke->operands = {code.Alloc<lir::VRegRange>(activity, 2), code.Alloc<lir::Method>(attach, attach->orig_index)};
-    code.instructions.InsertAfter(call, move); code.instructions.InsertAfter(move, constant); code.instructions.InsertAfter(constant, invoke); method->code->outs_count = std::max<uint16_t>(method->code->outs_count, 2); code.Assemble();
+    auto invoke = code.Alloc<lir::Bytecode>(); invoke->opcode = dex::OP_INVOKE_STATIC_RANGE; invoke->operands = {code.Alloc<lir::VRegRange>(argument, 2), code.Alloc<lir::Method>(target, target->orig_index)};
+    code.instructions.InsertAfter(call, move); code.instructions.InsertAfter(move, constant); code.instructions.InsertAfter(constant, invoke);
+    method->code->outs_count = std::max<uint16_t>(method->code->outs_count, 2); code.Assemble();
+}
+void instrument(ir::EncodedMethod* method, std::shared_ptr<ir::DexFile> ir, int ratio) {
+    require(instrumentable(method), "DEX", "unsafe final/native/abstract/static onResume in " + std::string(method->decl->parent->descriptor->c_str()));
+    lir::CodeIr code(method, ir); lir::Bytecode* call = findSuperCall(code, method, onResume);
+    require(call != nullptr, "DEX", "no safe invoke-super onResume for " + std::string(method->decl->parent->descriptor->c_str()));
+    injectCall(method, ir, code, call, "Landroid/app/Activity;", "attach", ratio);
+}
+void instrumentApplication(ir::EncodedMethod* method, std::shared_ptr<ir::DexFile> ir, int ratio,
+                           bool (*predicate)(ir::MethodDecl*)) {
+    require(instrumentable(method), "DEX", "unsafe final/native/abstract/static Application hook method in " + std::string(method->decl->parent->descriptor->c_str()));
+    lir::CodeIr code(method, ir); lir::Bytecode* call = findSuperCall(code, method, predicate);
+    require(call != nullptr, "DEX", "no safe invoke-super Application hook call for " + std::string(method->decl->parent->descriptor->c_str()));
+    injectCall(method, ir, code, call, "Landroid/app/Application;", "install", ratio);
+}
+bool applicationPatchable(const Bytes& input, const std::string& descriptor) {
+    dex::Reader reader(input.data(), input.size()); reader.CreateFullIr(); auto ir = reader.GetIr();
+    for (const auto& klass : ir->classes) if (descriptor == klass->type->descriptor->c_str()) {
+        bool attach = false, create = false;
+        for (auto method : klass->direct_methods) {
+            if (attachBaseContext(method->decl) && hasSuperCall(method, ir, attachBaseContext)) attach = true;
+            if (onCreate(method->decl) && hasSuperCall(method, ir, onCreate)) create = true;
+        }
+        for (auto method : klass->virtual_methods) {
+            if (attachBaseContext(method->decl) && hasSuperCall(method, ir, attachBaseContext)) attach = true;
+            if (onCreate(method->decl) && hasSuperCall(method, ir, onCreate)) create = true;
+        }
+        return attach || create;
+    }
+    return false;
 }
 struct Allocator : dex::Writer::Allocator { void* Allocate(size_t n) override { auto p = std::malloc(n); require(p != nullptr, "DEX", "DEX output allocation failed"); return p; } void Free(void* p) override { std::free(p); } };
 struct HelperOverflow {};
 struct BuiltDex { Bytes bytes; uint32_t patched = 0; };
-BuiltDex buildDex(const Bytes& input, const std::set<std::string>& activities, const Bytes* helper, int ratio) {
+BuiltDex buildDex(const Bytes& input, const std::set<std::string>& activities, const std::string& applicationClass, const Bytes* helper, int ratio) {
     BuiltDex result;
     {
         dex::Reader reader(input.data(), input.size()); reader.CreateFullIr(); auto ir = reader.GetIr();
-        for (const auto& klass : ir->classes) if (activities.count(klass->type->descriptor->c_str())) {
-            for (auto method : klass->direct_methods) if (onResume(method->decl)) { instrument(method, ir, ratio); ++result.patched; }
-            for (auto method : klass->virtual_methods) if (onResume(method->decl)) { instrument(method, ir, ratio); ++result.patched; }
+        for (const auto& klass : ir->classes) {
+            if (!applicationClass.empty() && applicationClass == klass->type->descriptor->c_str()) {
+                auto patch = [&](bool (*predicate)(ir::MethodDecl*)) {
+                    bool any = false;
+                    for (auto method : klass->direct_methods) if (predicate(method->decl) && hasSuperCall(method, ir, predicate)) {
+                        instrumentApplication(method, ir, ratio, predicate); ++result.patched; any = true;
+                    }
+                    for (auto method : klass->virtual_methods) if (predicate(method->decl) && hasSuperCall(method, ir, predicate)) {
+                        instrumentApplication(method, ir, ratio, predicate); ++result.patched; any = true;
+                    }
+                    return any;
+                };
+                if (!patch(attachBaseContext)) patch(onCreate);
+            } else if (applicationClass.empty() && activities.count(klass->type->descriptor->c_str())) {
+                for (auto method : klass->direct_methods) if (onResume(method->decl)) { instrument(method, ir, ratio); ++result.patched; }
+                for (auto method : klass->virtual_methods) if (onResume(method->decl)) { instrument(method, ir, ratio); ++result.patched; }
+            }
         }
         if (helper) { dex::Reader hr(helper->data(), helper->size()); hr.CreateFullIr(); HelperImporter importer(hr.GetIr(), ir); importer.import(); if (ir->strings.size() >= 65535 || ir->types.size() >= 65535 || ir->protos.size() >= 65535 || ir->fields.size() >= 65535 || ir->methods.size() >= 65535) throw HelperOverflow{}; }
         require(ir->types.size() <= 65535 && ir->protos.size() <= 65535 && ir->fields.size() <= 65535 && ir->methods.size() <= 65535, "DEX", "instrumentation exceeds DEX 64K references");
@@ -250,13 +311,15 @@ void readBack(const Bytes& bytes) {
 }
 }
 void validateDex(const Bytes& bytes) { DexView view(bytes); }
-DexResult transformDexes(ZipArchive& input, const Bytes& helper, int ratio, const std::string& work, const ItemProgress& onItem) {
-    require(ratio >= 0 && ratio <= 999, "DEX", "ratioTenths must be 0..999"); require(helper.size() <= kChunk, "DEX", "helper exceeds 1 MiB budget"); DexView helperView(helper); std::set<std::string> helperClasses; for (const auto& c : helperView.classes) helperClasses.insert(c.descriptor); require(helperClasses == std::set<std::string>{kRuntimeClass, kMathClass} && helperView.classes.size() == 2, "DEX", "runtime helper must define exactly the two approved classes");
+DexResult transformDexes(ZipArchive& input, const Bytes& helper, int ratio, const std::string& applicationClass, const std::string& work, const ItemProgress& onItem) {
+    require(ratio >= 0 && ratio <= 999, "DEX", "ratioTenths must be 0..999"); require(helper.size() <= kChunk, "DEX", "helper exceeds 1 MiB budget");
+    DexView helperView(helper); std::set<std::string> helperClasses; for (const auto& c : helperView.classes) helperClasses.insert(c.descriptor);
+    require(helperClasses == std::set<std::string>{kRuntimeClass, kMathClass, kSignatureClass} && helperView.classes.size() == 3, "DEX", "runtime helper must define exactly the three approved classes");
     auto names = input.dexNames(); std::unordered_map<std::string, ClassMeta> graph;
     const size_t totalWork = names.size() * 2;
     for (size_t i = 0; i < names.size(); ++i) {
         Bytes bytes = input.read(*input.find(names[i]), 128 * kChunk); DexView view(bytes, i);
-        for (const auto& c : view.classes) { require(c.descriptor != kRuntimeClass && c.descriptor != kMathClass, "DEX", "already-patched APK must not be processed again"); require(graph.emplace(c.descriptor, c).second, "DEX", "duplicate cross-DEX class definition: " + c.descriptor); }
+        for (const auto& c : view.classes) { require(c.descriptor != kRuntimeClass && c.descriptor != kMathClass && c.descriptor != kSignatureClass, "DEX", "already-patched APK must not be processed again"); require(graph.emplace(c.descriptor, c).second, "DEX", "duplicate cross-DEX class definition: " + c.descriptor); }
         if (onItem) onItem(i + 1, totalWork);
     }
     auto isFrameworkActivity = [](const std::string& name) {
@@ -280,23 +343,48 @@ DexResult transformDexes(ZipArchive& input, const Bytes& helper, int ratio, cons
     };
     std::vector<std::set<std::string>> activities(names.size());
     for (const auto& pair : graph) if (visit(pair.first) && !(pair.second.flags & (0x200 | 0x400)) && !isFrameworkActivity(pair.first)) activities[pair.second.dexIndex].insert(pair.first);
+
+    int applicationDex = -1;
+    if (!applicationClass.empty() && applicationClass != "Landroid/app/Application;") {
+        auto node = graph.find(applicationClass);
+        if (node != graph.end()) {
+            bool isApplication = false; std::set<std::string> seen; std::string current = applicationClass;
+            while (!current.empty()) {
+                if (current == "Landroid/app/Application;") { isApplication = true; break; }
+                require(seen.insert(current).second, "DEX", "class inheritance cycle: " + current);
+                auto parent = graph.find(current); if (parent == graph.end()) break;
+                current = parent->second.super;
+            }
+            if (isApplication) applicationDex = static_cast<int>(node->second.dexIndex);
+        }
+    }
+    bool useLifecycle = false;
+    if (applicationDex >= 0) {
+        Bytes bytes = input.read(*input.find(names[applicationDex]), 128 * kChunk);
+        useLifecycle = applicationPatchable(bytes, applicationClass);
+    }
+
     DexResult result; bool appendHelper = false;
     for (size_t i = 0; i < names.size(); ++i) {
+        const bool patchApplication = useLifecycle && i == static_cast<size_t>(applicationDex);
+        const bool patchActivities = !useLifecycle && !activities[i].empty();
         bool merge = i == 0;
-        if (activities[i].empty() && !merge) {
+        if (!patchApplication && !patchActivities && !merge) {
             if (onItem) onItem(names.size() + i + 1, totalWork);
             continue;
         }
         Bytes bytes = input.read(*input.find(names[i]), 128 * kChunk);
         if (merge && (u32(bytes, 56) >= 65535 || u32(bytes, 64) >= 65535 || u32(bytes, 72) >= 65535 || u32(bytes, 80) >= 65535 || u32(bytes, 88) >= 65535)) { merge = false; appendHelper = true; }
-        if (activities[i].empty() && !merge) {
+        if (!patchApplication && !patchActivities && !merge) {
             if (onItem) onItem(names.size() + i + 1, totalWork);
             continue;
         }
+        const std::set<std::string> emptyActivities;
         BuiltDex built;
-        try { built = buildDex(bytes, activities[i], merge ? &helper : nullptr, ratio); }
-        catch (const HelperOverflow&) { require(i == 0, "DEX", "unexpected helper overflow"); appendHelper = true; merge = false; built = buildDex(bytes, activities[i], nullptr, ratio); }
-        result.patchedActivities += built.patched;
+        try { built = buildDex(bytes, patchActivities ? activities[i] : emptyActivities, patchApplication ? applicationClass : std::string{}, merge ? &helper : nullptr, ratio); }
+        catch (const HelperOverflow&) { require(i == 0, "DEX", "unexpected helper overflow"); appendHelper = true; merge = false; built = buildDex(bytes, patchActivities ? activities[i] : emptyActivities, patchApplication ? applicationClass : std::string{}, nullptr, ratio); }
+        if (patchApplication) result.patchedApplication += built.patched;
+        else result.patchedActivities += built.patched;
         if (!built.patched && !merge) {
             if (onItem) onItem(names.size() + i + 1, totalWork);
             continue;
@@ -304,9 +392,8 @@ DexResult transformDexes(ZipArchive& input, const Bytes& helper, int ratio, cons
         readBack(built.bytes); std::string path = work + "/" + names[i]; { WriteFile output(path); output.write(built.bytes); output.sync(); } result.replacements.emplace(names[i], path);
         if (onItem) onItem(names.size() + i + 1, totalWork);
     }
-    require(result.patchedActivities > 0, "DEX", "no Activity has a safely patchable onResume()V");
+    require(useLifecycle ? result.patchedApplication > 0 : result.patchedActivities > 0, "DEX", useLifecycle ? "no safely patchable Application.onCreate()V" : "no Activity has a safely patchable onResume()V");
     if (appendHelper) { std::string name = "classes" + std::to_string(names.size() + 1) + ".dex", path = work + "/" + name; readBack(helper); { WriteFile output(path); output.write(helper); output.sync(); } result.replacements.emplace(name, path); result.helperDexMode = "appended_dex"; }
     else result.helperDexMode = "merged_primary";
     return result;
-}
-}
+}}

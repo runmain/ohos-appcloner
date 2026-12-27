@@ -12,7 +12,9 @@ import zlib
 
 CHUNK = 1 << 20
 RUNTIME = 'Lcom/appcloner/dockpadding/runtime/DockPaddingRuntime;'
+SIGNATURE = 'Lcom/appcloner/dockpadding/runtime/SignatureCompatibilityRuntime;'
 MATH = 'Lcom/appcloner/dockpadding/core/DockPaddingMath;'
+HELPER_ASSET = 'assets/dockpadding/original_cert.rsa'
 
 
 def check(condition, message):
@@ -163,7 +165,25 @@ def old_signature(name):
 
 
 def protected(name):
-    return name == 'resources.arsc' or name.startswith(('res/', 'lib/'))
+    return (not name.endswith('/') and not old_signature(name) and name != HELPER_ASSET and not re.fullmatch(
+        r'classes(?:[2-9]|[1-9][0-9]+)?\.dex', name)
+    )
+
+
+def protected_content_digest(archive):
+    digest = hashlib.sha256(b'APK-DOCK-PROTECTED-ENTRIES-V1')
+    count = 0
+    for item in sorted(archive.infolist(), key=lambda entry: entry.filename):
+        if not protected(item.filename):
+            continue
+        name = item.filename.encode('utf8')
+        content_hash = entry_hash(archive, item)
+        digest.update(struct.pack('<I', len(name)))
+        digest.update(name)
+        digest.update(struct.pack('<Q', item.file_size))
+        digest.update(content_hash.encode('ascii'))
+        count += 1
+    return digest.hexdigest(), count
 
 
 def verify_v2(path, source_manifest, source_entries, output_archive):
@@ -261,7 +281,7 @@ def dex_metadata(data, ratio):
         _, p = leb(u32(data, u32(data, 60) + 4 * i))
         strings.append(data[p:data.index(0, p)].decode('utf8', 'replace'))
     types = [strings[u32(data, u32(data, 68) + 4 * i)] for i in range(u32(data, 64))]
-    classes, attachments = set(), 0
+    classes, attachments, applications = set(), 0, 0
     for i in range(u32(data, 96)):
         base = u32(data, 100) + 32 * i
         classes.add(types[u32(data, base)])
@@ -286,21 +306,26 @@ def dex_metadata(data, ratio):
                 if not code or ratio is None:
                     continue
                 method = u32(data, 92) + 8 * method_index
-                if strings[u32(data, method + 4)] != 'onResume':
+                name = strings[u32(data, method + 4)]
+                if name not in ('onResume', 'onCreate', 'attachBaseContext'):
                     continue
+                expected = 'attach' if name == 'onResume' else 'install'
                 instructions = data[code + 16:code + 16 + 2 * u32(data, code + 12)]
                 units = struct.unpack('<' + 'H' * (len(instructions) // 2), instructions)
                 for j in range(2, len(units) - 2):
                     if units[j] & 255 != 0x77 or units[j] >> 8 != 2:
                         continue
                     called = u32(data, 92) + 8 * units[j + 1]
-                    if types[struct.unpack_from('<H', data, called)[0]] == RUNTIME and strings[u32(data, called + 4)] == 'attach':
+                    if types[struct.unpack_from('<H', data, called)[0]] == RUNTIME and strings[u32(data, called + 4)] == expected:
                         check(units[j - 2] & 255 == 0x13 and units[j - 1] == ratio, 'injected ratio constant mismatch')
-                        attachments += 1
-    return classes, attachments
+                        if name == 'onResume':
+                            attachments += 1
+                        else:
+                            applications += 1
+    return classes, attachments, applications
 
 
-def verify(source, output, ratio=None):
+def verify(source, output, ratio=None, skip_native_libraries=False):
     check(source.resolve() != output.resolve(), 'source and output must differ')
     with zipfile.ZipFile(source) as a, zipfile.ZipFile(output) as b:
         original, generated = a.infolist(), b.infolist()
@@ -309,20 +334,33 @@ def verify(source, output, ratio=None):
         check(all(not i.flag_bits & 1 for i in original + generated), 'encrypted ZIP entry rejected')
         source_names, output_names = set(a.namelist()), set(b.namelist())
         removed = {n for n in source_names if old_signature(n)}
+        native_names = {n for n in source_names if n.startswith('lib/') and n.endswith('.so')}
         dex_names = lambda names: sorted((n for n in names if re.fullmatch(r'classes(?:[2-9][0-9]*|1[0-9]+)?\.dex', n)), key=lambda n: (len(n), n))
         original_dex, output_dex = dex_names(source_names), dex_names(output_names)
-        check(source_names - removed <= output_names and not any(old_signature(n) for n in output_names), 'old signatures / missing entries')
+        output_native_names = {n for n in output_names if n.startswith('lib/') and n.endswith('.so')}
+        check(output_native_names == native_names, 'native library set mismatch')
+        check(source_names - removed <= output_names and
+              not any(old_signature(n) for n in output_names), 'old signatures / missing entries')
         added = output_names - source_names
         expected_append = 'classes' + str(len(original_dex) + 1) + '.dex'
-        check(not added or added == {expected_append}, 'unexpected added ZIP entry')
+        source_certificates = {n for n in source_names if old_signature(n) and
+                               n.upper().endswith(('.RSA', '.DSA', '.EC'))}
+        expected_added = {expected_append}
+        if source_certificates:
+            expected_added.add(HELPER_ASSET)
+        check(added <= expected_added, 'unexpected added ZIP entry')
+        if source_certificates:
+            check(HELPER_ASSET in output_names, 'source certificate helper asset missing')
         check(len(output_dex) in (len(original_dex), len(original_dex) + 1), 'DEX count mismatch')
-        tracked, original_classes, output_classes, attachments = 0, set(), set(), 0
+        tracked, original_classes, output_classes, attachments, applications = 0, set(), set(), 0, 0
         extract_native_libs = manifest_extract_native_libs(a.read('AndroidManifest.xml'))
         with output.open('rb') as file:
             for item in generated:
                 name = item.filename
                 if name in source_names and name not in original_dex:
-                    check(entry_hash(a, a.getinfo(name)) == entry_hash(b, item), 'entry content changed: ' + name)
+                    source_item = a.getinfo(name)
+                    check(source_item.file_size == item.file_size and entry_hash(a, source_item) == entry_hash(b, item),
+                          'entry content changed: ' + name)
                 if protected(name):
                     tracked += 1
                 is_so = not item.is_dir() and name.startswith('lib/') and name.endswith('.so')
@@ -351,26 +389,39 @@ def verify(source, output, ratio=None):
                     while pos < len(extra_data):
                         check(pos + 4 <= len(extra_data), 'invalid alignment extra')
                         tag, size = struct.unpack_from('<HH', extra_data, pos)
+                        if tag == 0xd935:
+                            check(tag not in ids and size >= 2 and pos + 6 <= len(extra_data) and
+                                  struct.unpack_from('<H', extra_data, pos + 4)[0] == align,
+                                  'invalid alignment field: ' + name)
                         ids.append(tag)
                         pos += 4 + size
                     check(pos == len(extra_data) and 0xd935 in ids, 'alignment extra 0xd935 missing')
         for name in original_dex:
-            classes, _ = dex_metadata(a.read(name), None)
+            classes, _, _ = dex_metadata(a.read(name), None)
             check(not original_classes & classes, 'duplicate source class')
             original_classes |= classes
         for name in output_dex:
-            classes, count = dex_metadata(b.read(name), ratio)
+            classes, count, app_count = dex_metadata(b.read(name), ratio)
             check(not output_classes & classes, 'duplicate output class')
             output_classes |= classes
             attachments += count
-        check(output_classes == original_classes | {RUNTIME, MATH}, 'source classes changed / helper classes missing')
+            applications += app_count
+        check(output_classes == original_classes | {RUNTIME, MATH, SIGNATURE}, 'source classes changed / helper classes missing')
         if ratio is not None:
-            check(attachments > 0, 'no matching Activity attachment found')
+            check(attachments + applications > 0, 'no matching lifecycle injection found')
         result = verify_v2(output, a.read('AndroidManifest.xml'), source_names, b)
+        source_manifest = a.read('AndroidManifest.xml')
+        protected_digest, protected_count = protected_content_digest(a)
         result.update({'inputSha256': file_hash(source), 'outputSha256': file_hash(output),
+                       'manifestSha256': hashlib.sha256(source_manifest).hexdigest(),
+                       'manifestBytes': len(source_manifest), 'manifestVerified': True,
+                       'protectedContentSha256': protected_digest, 'protectedEntryCount': protected_count,
+                       'skipNativeLibraries': skip_native_libraries,
+                       'nativeLibrariesPreserved': len(native_names),
                        'trackedEntryCount': tracked, 'sourceDexCount': len(original_dex),
                        'outputDexCount': len(output_dex), 'injectedOnResumeCount': attachments,
-                       'helperDexMode': 'appended_dex' if added else 'merged_primary'})
+                       'injectedApplicationCount': applications,
+                       'helperDexMode': 'appended_dex' if len(output_dex) == len(original_dex) + 1 else 'merged_primary'})
         return result
 
 
@@ -379,11 +430,12 @@ def main():
     parser.add_argument('source', type=Path)
     parser.add_argument('output', type=Path)
     parser.add_argument('--ratio-tenths', type=int)
+    parser.add_argument('--skip-native-libraries', action='store_true')
     parser.add_argument('--json', type=Path)
     args = parser.parse_args()
     try:
         check(args.ratio_tenths is None or 0 <= args.ratio_tenths <= 999, 'ratio must be 0..999')
-        result = verify(args.source, args.output, args.ratio_tenths)
+        result = verify(args.source, args.output, args.ratio_tenths, args.skip_native_libraries)
         text = json.dumps(result, ensure_ascii=False, indent=2) + '\n'
         if args.json:
             args.json.write_text(text, encoding='utf8')
